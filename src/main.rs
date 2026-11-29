@@ -230,6 +230,20 @@ fn spawn_usage_sync_task() -> UsageSyncTask {
     }
 }
 
+/// 啟動時印出實際載入的 `additional_sources`。
+///
+/// 背景同步每 5 秒都會重新讀取設定檔（`SourceConfig::load`），因此這段提示只能
+/// 在啟動流程輸出一次，不可放在設定載入的路徑內。設定檔格式錯誤會由首次同步以
+/// 既有錯誤訊息回報，這裡不重複輸出。
+fn announce_additional_sources() {
+    let Ok(config) = config::SourceConfig::load() else {
+        return;
+    };
+    if let Some(report) = config.additional_sources_report() {
+        println!("{report}");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     updater::wait_for_parent_exit_if_requested().await;
@@ -423,6 +437,7 @@ async fn main() {
             std::process::exit(1);
         });
     println!("🌐 服務綁定位址: {bind_address}");
+    announce_additional_sources();
     let browser_url = browser_url_for_bind_address(bind_address);
     browser::announce_dashboard(&browser_url);
 

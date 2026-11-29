@@ -24,6 +24,26 @@ pub(crate) enum Harness {
 }
 
 impl Harness {
+    /// `additional_sources` 在 `config.yaml` 中使用的鍵名；啟動訊息需要它才能
+    /// 印出使用者看得懂的來源名稱（而不是 Rust 的 `Debug` 變體名）。
+    pub(crate) fn config_key(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::AntigravityApp => "antigravity_app",
+            Self::Copilot => "copilot",
+            Self::CopilotApp => "copilot_app",
+            Self::Vscode => "vscode",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+            Self::Muse => "muse",
+            Self::Mcode => "mcode",
+        }
+    }
+
     pub(crate) fn primary_root(self) -> Option<PathBuf> {
         use crate::db;
         Some(match self {
@@ -48,6 +68,10 @@ impl Harness {
 pub(crate) struct SourceConfig {
     #[serde(default)]
     additional_sources: BTreeMap<Harness, Vec<PathBuf>>,
+    /// 實際載入的設定檔路徑；由 [`SourceConfig::parse`] 填入，僅供啟動訊息顯示，
+    /// 不屬於使用者可設定的欄位。
+    #[serde(skip)]
+    config_path: Option<PathBuf>,
 }
 
 /// Keep the existing config search order shared with the updater. The first
@@ -85,6 +109,7 @@ impl SourceConfig {
     fn parse(content: &str, config_path: &Path) -> Result<Self, String> {
         let mut config: Self = serde_yaml_ng::from_str(content)
             .map_err(|error| format!("{} 設定格式錯誤: {error}", config_path.display()))?;
+        config.config_path = Some(config_path.to_path_buf());
         let base = config_path.parent().unwrap_or_else(|| Path::new("."));
         for (harness, paths) in &mut config.additional_sources {
             for path in paths {
@@ -102,6 +127,51 @@ impl SourceConfig {
             }
         }
         Ok(config)
+    }
+
+    /// 啟動時回報實際載入的 `additional_sources`：使用者才能確認設定檔是否真的
+    /// 被讀到、路徑是否還存在，以及哪些路徑因為重複而未生效。
+    ///
+    /// 沒有任何額外來源時回傳 `None`，避免預設安裝每次啟動都多印一段沒有內容的訊息。
+    pub(crate) fn additional_sources_report(&self) -> Option<String> {
+        let total: usize = self.additional_sources.values().map(Vec::len).sum();
+        if total == 0 {
+            return None;
+        }
+
+        let location = self
+            .config_path
+            .as_ref()
+            .map(|path| format!("，設定檔：{}", path.display()))
+            .unwrap_or_default();
+        let mut lines = Vec::with_capacity(total + 1);
+        lines.push(format!(
+            "📁 已載入 additional_sources 額外來源（共 {total} 個路徑{location}）"
+        ));
+
+        for (harness, paths) in &self.additional_sources {
+            // 實際同步時採用的清單（含去重與 Antigravity CLI/App 互斥規則），
+            // 據此標示哪些設定路徑不會被讀取，避免訊息與實際行為不一致。
+            let roots = self.roots(*harness);
+            let mut reported: HashSet<&Path> = HashSet::new();
+            for path in paths {
+                let note =
+                    if !reported.insert(path.as_path()) || !roots.iter().any(|root| root == path) {
+                        "（與其他來源重複，已略過）"
+                    } else if !path.exists() {
+                        "（目前不存在）"
+                    } else {
+                        ""
+                    };
+                lines.push(format!(
+                    "   • {}：{}{note}",
+                    harness.config_key(),
+                    path.display()
+                ));
+            }
+        }
+
+        Some(lines.join("\n"))
     }
 
     pub(crate) fn roots(&self, harness: Harness) -> Vec<PathBuf> {
@@ -252,6 +322,100 @@ mod tests {
         }
         for path in &config.additional_sources[&Harness::Copilot] {
             assert!(config.roots(Harness::CopilotApp).contains(path));
+        }
+    }
+
+    #[test]
+    fn additional_sources_report_stays_silent_without_configured_paths() {
+        for yaml in ["", "additional_sources:\n  codex: []\n  claude: []\n"] {
+            let config = SourceConfig::parse(yaml, Path::new("config.yaml")).unwrap();
+            assert!(config.additional_sources_report().is_none());
+        }
+        assert!(SourceConfig::default()
+            .additional_sources_report()
+            .is_none());
+    }
+
+    #[test]
+    fn additional_sources_report_lists_paths_and_flags_missing_or_repeated_ones() {
+        let base =
+            std::env::temp_dir().join(format!("insights-source-report-{}", std::process::id()));
+        let existing = base.join("cloud/laptop/.codex");
+        std::fs::create_dir_all(&existing).unwrap();
+        let missing = base.join("offline/.codex");
+        let existing = absolute_root(&existing);
+        let config = SourceConfig::parse(
+            &format!(
+                "additional_sources:\n  codex:\n    - '{}'\n    - '{}'\n    - '{}'\n",
+                existing.display(),
+                existing.display(),
+                missing.display()
+            ),
+            &base.join("config.yaml"),
+        )
+        .unwrap();
+
+        let report = config.additional_sources_report().unwrap();
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(lines.len(), 4, "{report}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "📁 已載入 additional_sources 額外來源（共 3 個路徑，設定檔：{}）",
+                base.join("config.yaml").display()
+            )
+        );
+        assert_eq!(lines[1], format!("   • codex：{}", existing.display()));
+        assert_eq!(
+            lines[2],
+            format!(
+                "   • codex：{}（與其他來源重複，已略過）",
+                existing.display()
+            )
+        );
+        assert_eq!(
+            lines[3],
+            format!("   • codex：{}（目前不存在）", missing.display())
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn harness_config_keys_round_trip_through_the_config_parser() {
+        let harnesses = [
+            Harness::Antigravity,
+            Harness::AntigravityApp,
+            Harness::Copilot,
+            Harness::CopilotApp,
+            Harness::Vscode,
+            Harness::Codex,
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Grok,
+            Harness::Pi,
+            Harness::Omp,
+            Harness::Muse,
+            Harness::Mcode,
+        ];
+        let mut keys = HashSet::new();
+        for harness in harnesses {
+            let key = harness.config_key();
+            assert!(keys.insert(key), "duplicate config key: {key}");
+            let config = SourceConfig::parse(
+                &format!("additional_sources:\n  {key}: ['key-probe/{key}']\n"),
+                Path::new("config.yaml"),
+            )
+            .unwrap();
+            assert_eq!(
+                config
+                    .additional_sources
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![harness],
+                "{key} must deserialize back to {harness:?}"
+            );
         }
     }
 

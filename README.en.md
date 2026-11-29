@@ -588,6 +588,7 @@ additional_sources:
 ```
 
 - These paths **extend** the primary source. Default locations remain enabled; existing variables such as `CODEX_DIR` still override the primary location. Omit unused tools or use `[]`.
+- **Confirm the loaded sources on startup**: the server log prints the `config.yaml` it actually read plus every extra source (for example `codex：/Users/you/.codex-dora`). Paths that do not exist yet are marked `（目前不存在）` and paths skipped as duplicates are marked `（與其他來源重複，已略過）`. Nothing is printed when `additional_sources` is empty.
 - Startup, background sync, and **Sync Now** reload the file. Save changes and click Sync Now; no restart is required.
 - Paths accept absolute paths, `~`, `$HOME`, `%USERPROFILE%`, `%LOCALAPPDATA%`, and `%APPDATA%`. Relative paths resolve against the selected config file's directory. Use YAML single quotes for Windows paths, e.g. `'D:\Cloud Drive\laptop\.codex'`.
 - Keep separate folders per computer and preserve each tool's directory structure. Download cloud files locally before syncing. The dashboard reads local files; your cloud drive handles transfer. Sharing `token_usage_insights.db` is unnecessary.

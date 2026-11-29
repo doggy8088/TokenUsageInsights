@@ -2,6 +2,13 @@
 
 本文件記錄 TokenUsageInsights 各正式版本的實際變更。內容依 Git 標籤間的提交記錄與檔案差異整理，格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本編號遵循 [Semantic Versioning](https://semver.org/lang/zh-TW/)。
 
+## [未發行]
+
+### 新增與改善
+
+- **啟動時列出已載入的 `additional_sources`**：服務啟動日誌會印出實際讀取的設定檔路徑與每個額外來源（例如 `codex：/Users/will/.codex-dora`），並標示「目前不存在」或「與其他來源重複，已略過」的路徑，讓使用者能直接確認設定是否生效，不必再猜測是否讀到 `config.yaml`。未設定額外來源時不輸出任何多餘訊息。
+- 背景增量同步每 5 秒會重新讀取設定檔，因此這段提示只在啟動時輸出一次，不會隨每次同步重複輸出；`config.yaml` 格式錯誤仍由既有的同步錯誤訊息回報。
+
 ## [1.10.0] - 2026-11-25
 
 本次 minor release 讓看板同時收集 Antigravity 桌面 App 的原生會話，並與 Antigravity CLI 合併在同一個 Agent 下，以「CLI」與「App」標籤標示來源。
@@ -1303,7 +1310,7 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.1...HEAD
+[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...HEAD
 [1.8.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.6.7...v1.7.0
