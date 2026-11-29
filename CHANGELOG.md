@@ -2,12 +2,13 @@
 
 本文件記錄 TokenUsageInsights 各正式版本的實際變更。內容依 Git 標籤間的提交記錄與檔案差異整理，格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本編號遵循 [Semantic Versioning](https://semver.org/lang/zh-TW/)。
 
-## [未發行]
+## [1.11.0] - 2026-11-29
+
+本次 minor release 新增 `reset` 快取重置與 `sources` 來源診斷兩個本機 CLI 子命令，讓更換資料來源資料夾路徑這件事從「靠猜」變成可驗證、可收拾；同時帶來 `config.yaml` 自訂模型價格（`pricing.models`）、啟動時列出 `additional_sources` 載入結果，以及更完整的 `--help` 說明。
 
 ### 新增與改善
 
-- **啟動時列出已載入的 `additional_sources`**：服務啟動日誌會印出實際讀取的設定檔路徑與每個額外來源（例如 `codex：/Users/will/.codex-dora`），並標示「目前不存在」或「與其他來源重複，已略過」的路徑，讓使用者能直接確認設定是否生效，不必再猜測是否讀到 `config.yaml`。未設定額外來源時不輸出任何多餘訊息。
-- 背景增量同步每 5 秒會重新讀取設定檔，因此這段提示只在啟動時輸出一次，不會隨每次同步重複輸出；`config.yaml` 格式錯誤仍由既有的同步錯誤訊息回報。
+- **啟動時列出已載入的 `additional_sources`**：服務啟動日誌會印出實際讀取的設定檔路徑與每個額外來源（例如 `codex：/Users/will/.codex-dora`），並標示「目前不存在」或「與其他來源重複，已略過」的路徑，讓使用者能直接確認設定是否生效，不必再猜測是否讀到 `config.yaml`。未設定額外來源時不輸出任何多餘訊息。背景增量同步每 5 秒會重新讀取設定檔，因此這段提示只在啟動時輸出一次，不會隨每次同步重複輸出；`config.yaml` 格式錯誤仍由既有的同步錯誤訊息回報。
 - **`config.yaml` 支援自訂模型價格（`pricing.models`）**：可為 `pricing.csv` 未收錄的模型（本地模型、公司內部別名，例如 `duotify-dev`）指定 `input`／`cache_input`／`output` 單價，或寫成字串別名聲明「等同某個既有模型」並沿用其完整規則（含長上下文分段與 Claude 快取寫入費率），藉此消除 `計算成本失敗: ... 找不到可用的模型價格規則` 警告並正確估算費用。名稱比對忽略大小寫與符號，因此 `duotify-dev`、`duotify-dev:1017`、`duotify-dev · low` 會命中同一條設定；同時定義 `duotify` 與 `duotify-dev` 時以較長的鍵優先。
 - **自訂價格整合進看板**：「費用標準」表格會把自訂單價標示為 `config.yaml 自訂`、別名標示為 `config.yaml 別名` 並置頂顯示，被同名自訂價取代的 `pricing.csv` 分段列不再重複列出；啟動日誌會列出載入筆數、設定檔路徑與每筆內容。設定檔每次計價與查詢時重新讀取，存檔後不必重啟；費用為讀取時計算，歷史資料自動套用新價格。
 - **設定錯誤只警告不中斷**：格式錯誤、缺欄位、負數或非數字單價、別名循環與找不到目標模型等情況，會逐筆以 `⚠️` 輸出（執行期同訊息只提示一次）並略過該筆，其餘有效項目照常生效；供應商回報的實際費用仍優先於估算值。
@@ -1330,7 +1331,9 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...HEAD
+[1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
+[1.10.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.9.0...v1.10.0
+[1.9.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.2...v1.9.0
 [1.8.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.6.7...v1.7.0
