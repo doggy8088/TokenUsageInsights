@@ -564,6 +564,7 @@ Rows outside every configured root (still counted in usage):
 - `cache` keeps hook cursors (`usage-YYYY-MM-DD.jsonl`). Clearing a cursor while keeping rows would let the next read write the already-split daily aggregate back as extra rows, so hook cursors are only cleared by `rows` / `all`.
 - Every mode keeps `migration:%` one-shot migration gates, so no data-repair migration is re-triggered by accident.
 - `--source-dir` only works with `--mode rows`; when the directory has no registered source you must also pass `--agent`.
+- If the `--source-dir` path leaves no trace at all in the database (neither registered nor any leftover rows), the command exits with code `1` and explains the likely cause instead of silently doing nothing. A registered directory with no leftover rows counts as already clean and still succeeds, so the same command can be re-run safely.
 - Reset is refused while the dashboard service is running; stop it first or pass `--force` (the dashboard will briefly show incomplete data).
 - Back up `token_usage_insights.db` (including `-wal` and `-shm`) before running `rows` / `all`.
 

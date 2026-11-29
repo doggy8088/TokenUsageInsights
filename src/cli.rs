@@ -383,6 +383,7 @@ fn print_reset_help() {
   --all-agents         套用到全部 Agent
   --source-dir <path>  只搭配 --mode rows；只刪除該目錄下的殘留列。
                        若該目錄沒有對應的已登錄來源，必須同時指定 --agent。
+                       未登錄且沒有任何殘留列時以離開碼 1 結束，避免誤以為已清除。
   --dry-run            只計算並印出報告，不寫入任何變更（不需要 --yes）
   --yes, -y            rows / all 模式必須加上才執行
   --no-sync            只刪除，不重新掃描來源與重建搜尋索引
@@ -595,22 +596,21 @@ fn run_reset(args: &[String]) -> i32 {
 
     // 沒有對應的已登錄目錄時只能用 transcript_path 前綴比對，
     // 範圍無法收斂到單一 Agent，因此必須要求 --agent。
+    let mut source_dir_registered = false;
     if let Some(dir) = source_dir.as_deref() {
-        if scope_assistants.is_none() {
-            match maintenance::source_dir_is_registered(&conn, dir) {
-                Ok(true) => {}
-                Ok(false) => {
-                    eprintln!(
-                        "找不到與 {} 對應的已登錄來源目錄，請同時指定 --agent <name>",
-                        dir.display()
-                    );
-                    return 2;
-                }
-                Err(err) => {
-                    eprintln!("讀取來源目錄失敗: {err}");
-                    return 1;
-                }
+        match maintenance::source_dir_is_registered(&conn, dir) {
+            Ok(registered) => source_dir_registered = registered,
+            Err(err) => {
+                eprintln!("讀取來源目錄失敗: {err}");
+                return 1;
             }
+        }
+        if scope_assistants.is_none() && !source_dir_registered {
+            eprintln!(
+                "找不到與 {} 對應的已登錄來源目錄，請同時指定 --agent <name>",
+                dir.display()
+            );
+            return 2;
         }
     }
 
@@ -677,6 +677,23 @@ fn run_reset(args: &[String]) -> i32 {
 
     if mode == maintenance::ResetMode::Cache {
         println!("  說明：cache 模式保留 hook 游標，避免重讀每日聚合造成重複計算。");
+    }
+    // `--source-dir` 一筆都沒對到時，最常見的原因是路徑寫錯（相對路徑會被接上目前
+    // 工作目錄，或根本不是這個資料庫記錄過的根目錄）。未登錄又零筆一律視為失敗，
+    // 避免使用者以為已經清乾淨；已登錄但零筆代表先前已清過，維持成功以保留可重複
+    // 執行的特性。
+    if scope.source_dir.is_some()
+        && report.usage_rows_deleted == 0
+        && report.source_dirs_deleted == 0
+    {
+        if source_dir_registered {
+            println!("  說明：這個來源目錄沒有符合本次範圍的殘留列，可能先前已清除。");
+        } else {
+            eprintln!(
+                "⚠️ 指定的來源目錄在資料庫中沒有任何痕跡，未刪除任何資料。\n   請確認是絕對路徑，且與 sources 列出的舊來源一致（可用 sources --verbose 檢查實際路徑）。"
+            );
+            return 1;
+        }
     }
     if dry_run {
         return 0;

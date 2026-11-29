@@ -599,6 +599,7 @@ claude       legacy             /Volumes/SSD/old-claude                         
 - `cache` 模式會保留 hook 游標（`usage-YYYY-MM-DD.jsonl`）。若只清游標卻保留列，重讀舊 hook 檔會把已拆分成逐筆的每日聚合再寫回來，變成重複計算，因此 hook 游標只在 `rows` / `all` 模式一起清。
 - 任何模式都會保留 `migration:%` 一次性遷移閘門，不會誤觸資料修復遷移。
 - `--source-dir` 只能搭配 `--mode rows`；若該目錄沒有對應的已登錄來源，必須同時指定 `--agent`。
+- `--source-dir` 指定的路徑若在資料庫中完全沒有痕跡（未登錄、也沒有任何殘留列），會以離開碼 `1` 結束並提示可能原因，不會安靜地甚麼都不做；已登錄但沒有殘留列的目錄則視為已完成並維持成功，因此同一道命令可重複執行。
 - 看板服務仍在執行時預設拒絕重置，需先停止服務或加上 `--force`（看板會短暫顯示不完整資料）。
 - 執行 `rows` / `all` 前建議先備份 `token_usage_insights.db`（含 `-wal`、`-shm`）。
 

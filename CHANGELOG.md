@@ -2,6 +2,16 @@
 
 本文件記錄 TokenUsageInsights 各正式版本的實際變更。內容依 Git 標籤間的提交記錄與檔案差異整理，格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本編號遵循 [Semantic Versioning](https://semver.org/lang/zh-TW/)。
 
+## [未發行]
+
+### 新增與改善
+
+- **`reset --source-dir` 對不到資料時不再安靜結束**：指定的路徑若既未登錄、也沒有任何殘留列，會以離開碼 `1` 結束並說明可能原因（例如用了相對路徑而被接上目前工作目錄，或根本不是這個資料庫記錄過的根目錄），避免使用者誤以為已經清乾淨；已登錄但沒有殘留列的目錄視為已完成並維持成功，因此同一道命令可重複執行。`reset --help` 與五語系 README 同步補充這個行為。
+
+### 相容性
+
+- 離開碼語意維持不變：`0` 成功、`1` 執行失敗、`2` 用法錯誤；本次只是把「路徑在資料庫中完全沒有痕跡」從原本的靜默成功改判為執行失敗。
+
 ## [1.11.0] - 2026-11-29
 
 本次 minor release 新增 `reset` 快取重置與 `sources` 來源診斷兩個本機 CLI 子命令，讓更換資料來源資料夾路徑這件事從「靠猜」變成可驗證、可收拾；同時帶來 `config.yaml` 自訂模型價格（`pricing.models`）、啟動時列出 `additional_sources` 載入結果，以及更完整的 `--help` 說明。
@@ -1331,6 +1341,7 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
+[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...HEAD
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.2...v1.9.0

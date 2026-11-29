@@ -564,6 +564,7 @@ claude       legacy             /Volumes/SSD/old-claude                         
 - `cache` 模式会保留 hook 游标（`usage-YYYY-MM-DD.jsonl`）。若只清游标却保留行，重读旧 hook 文件会把已拆分成逐行的每日汇总再写回来，变成重复计算，因此 hook 游标只在 `rows` / `all` 模式一起清除。
 - 任何模式都会保留 `migration:%` 一次性迁移开关，不会误触发数据修复迁移。
 - `--source-dir` 只能搭配 `--mode rows`；若该目录没有对应的已登录来源，必须同时指定 `--agent`。
+- `--source-dir` 指定的路径若在数据库中完全没有痕迹（未登录、也没有任何残留行），会以退出码 `1` 结束并提示可能原因，不会安静地什么都不做；已登录但没有残留行的目录视为已完成并保持成功，因此同一条命令可重复执行。
 - 看板服务仍在运行时默认拒绝重置，需先停止服务或加上 `--force`（看板会短暂显示不完整数据）。
 - 执行 `rows` / `all` 前建议先备份 `token_usage_insights.db`（含 `-wal`、`-shm`）。
 
