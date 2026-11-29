@@ -1,7 +1,9 @@
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct PricingRule {
@@ -110,14 +112,118 @@ pub fn load_pricing_rules() -> Vec<PricingRule> {
         .collect()
 }
 
+fn rule_from_entry(entry: &PricingEntry) -> PricingRule {
+    PricingRule {
+        model_name: entry.model_name.clone(),
+        input_price: entry.input_price,
+        cache_input_price: entry.cache_input_price,
+        output_price: entry.output_price,
+    }
+}
+
 /// 載入價格規則並完成一次性的標籤解析，供大量聚合的 API 重複使用。
+///
+/// `config.yaml` 的 `pricing.models` 會疊在 `pricing.csv` 之上：自訂價格優先，
+/// 別名則在計價時改寫模型名。設定檔每次呼叫都重新讀取，修改後不需重啟。
 pub fn load_prepared_pricing_rules() -> PreparedPricingRules {
-    PreparedPricingRules::from_rules(load_pricing_rules())
+    let base_rules = load_pricing_rules();
+    let overrides = crate::pricing_config::load_overrides(&base_rules);
+    report_pricing_config_warnings(&overrides);
+    PreparedPricingRules::from_rules_with_aliases(
+        merge_pricing_rules(base_rules, &overrides.rules),
+        overrides.aliases,
+    )
+}
+
+/// 把自訂價格規則疊到既有規則上。
+///
+/// 同名自訂價格必須整組取代 `pricing.csv` 中相同基底名稱的規則（含所有長上下文
+/// 分段），否則 `find_rule_index` 在距離相同時會偏好「有門檻」的 CSV 規則，
+/// 自訂價在長上下文請求就永遠用不到。基底名稱只做正規化後的完全相等比對，
+/// 以免誤刪名稱相近但其實不同的模型。
+fn merge_pricing_rules(base: Vec<PricingRule>, overrides: &[PricingRule]) -> Vec<PricingRule> {
+    if overrides.is_empty() {
+        return base;
+    }
+    let shadowed: Vec<String> = overrides
+        .iter()
+        .map(|rule| parse_threshold_rule(&rule.model_name).0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut merged = overrides.to_vec();
+    merged.extend(base.into_iter().filter(|rule| {
+        let (name, _) = parse_threshold_rule(&rule.model_name);
+        !shadowed.contains(&name)
+    }));
+    merged
+}
+
+/// 把 `config.yaml` 的設定警告記為已輸出。
+///
+/// 啟動訊息已經完整列過一次，若不在這裡登記，執行期第一次計價會再印一次。
+pub(crate) fn mark_pricing_config_warnings_reported(
+    overrides: &crate::pricing_config::PricingOverrides,
+) {
+    if overrides.warnings.is_empty() {
+        return;
+    }
+    let mut reported = match reported_warnings().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    reported.extend(overrides.warnings.iter().cloned());
+}
+
+fn reported_warnings() -> &'static Mutex<HashSet<String>> {
+    static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    REPORTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 啟動後首次需要計價時，把 `config.yaml` 的設定警告印出來（每則只印一次），
+/// 避免每個請求都重複洗版。
+fn report_pricing_config_warnings(overrides: &crate::pricing_config::PricingOverrides) {
+    if overrides.warnings.is_empty() {
+        return;
+    }
+    let mut reported = match reported_warnings().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for warning in &overrides.warnings {
+        if reported.insert(warning.clone()) {
+            eprintln!("⚠️ 自訂模型價格設定：{warning}");
+        }
+    }
+}
+
+/// 「費用標準」表格用：`config.yaml` 的自訂價格與別名列排在最前面，
+/// 被自訂價格取代的同名 `pricing.csv` 列則不再顯示。
+pub fn load_pricing_table_entries() -> Vec<PricingEntry> {
+    let mut entries = load_pricing_entries();
+    let base_rules: Vec<PricingRule> = entries.iter().map(rule_from_entry).collect();
+    let overrides = crate::pricing_config::load_overrides(&base_rules);
+    report_pricing_config_warnings(&overrides);
+    if overrides.entries.is_empty() {
+        return entries;
+    }
+    let shadowed: Vec<String> = overrides
+        .entries
+        .iter()
+        .map(|entry| parse_threshold_rule(&entry.model_name).0)
+        .filter(|name| !name.is_empty())
+        .collect();
+    entries.retain(|entry| {
+        let (name, _) = parse_threshold_rule(&entry.model_name);
+        !shadowed.contains(&name)
+    });
+    let mut table = overrides.entries;
+    table.append(&mut entries);
+    table
 }
 
 /// Parsed long-context threshold marker from a pricing rule label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThresholdRule {
+pub(crate) struct ThresholdRule {
     is_greater: bool,
     threshold_tokens: u64,
 }
@@ -126,7 +232,7 @@ struct ThresholdRule {
 ///
 /// Threshold labels have appeared as `(>272k)`, `(>272k context length)`, and
 /// `(>200k)`. Parse the number instead of coupling matching to one boundary.
-fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>) {
+pub(crate) fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>) {
     let lower = name.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let context_length: Vec<char> = "context length".chars().collect();
@@ -248,10 +354,46 @@ struct PreparedRule {
 pub struct PreparedPricingRules {
     rules: Vec<PricingRule>,
     parsed: Vec<PreparedRule>,
+    /// `config.yaml` 定義的別名：正規化模型名 → 目標模型標籤。
+    ///
+    /// 依鍵長由長到短排序，讓 `duotify-dev` 優先於 `duotify` 被比對到。
+    aliases: Vec<(String, String)>,
 }
 
 impl PreparedPricingRules {
     pub fn from_rules(rules: Vec<PricingRule>) -> Self {
+        Self::from_rules_with_aliases(rules, Vec::new())
+    }
+
+    /// 建立規則集，並附上 `config.yaml` 定義的模型別名。
+    ///
+    /// 別名不是額外的價格規則，而是在計價前把模型名改寫成目標模型，因此
+    /// 目標模型的長上下文分段與 Claude 快取寫入定價都原封不動沿用。
+    /// 別名鍵會在這裡再做一次正規化（忽略大小寫、符號與長上下文標記），
+    /// 讓呼叫端不必自行處理。
+    pub fn from_rules_with_aliases(
+        rules: Vec<PricingRule>,
+        aliases: Vec<(String, String)>,
+    ) -> Self {
+        let mut normalized: Vec<(String, String)> = Vec::with_capacity(aliases.len());
+        for (key, target) in aliases {
+            let key = parse_threshold_rule(&key).0;
+            if key.is_empty() || target.trim().is_empty() {
+                continue;
+            }
+            if normalized.iter().any(|(seen, _)| *seen == key) {
+                continue;
+            }
+            normalized.push((key, target));
+        }
+        normalized.sort_by(|left, right| {
+            right
+                .0
+                .len()
+                .cmp(&left.0.len())
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let aliases = normalized;
         let parsed = rules
             .iter()
             .map(|rule| {
@@ -264,7 +406,30 @@ impl PreparedPricingRules {
                 }
             })
             .collect();
-        Self { rules, parsed }
+        Self {
+            rules,
+            parsed,
+            aliases,
+        }
+    }
+
+    /// 依正規化模型名找出別名目標；比對順序為「完全相等」優先，其次取最長的
+    /// 子字串別名鍵（`aliases` 已排序），以吸收 `:1017`、` · low` 之類的裝飾。
+    fn resolve_alias(&self, model_base: &str) -> Option<&str> {
+        if model_base.is_empty() {
+            return None;
+        }
+        if let Some((_, target)) = self
+            .aliases
+            .iter()
+            .find(|(key, _)| key.as_str() == model_base)
+        {
+            return Some(target.as_str());
+        }
+        self.aliases
+            .iter()
+            .find(|(key, _)| model_base.contains(key.as_str()))
+            .map(|(_, target)| target.as_str())
     }
 
     /// 與自由函式 `calculate_usage_cost` 相同的參數與錯誤語意，但走預先解析的規則。
@@ -362,10 +527,23 @@ impl PreparedPricingRules {
             return Ok(0.0);
         }
 
-        let (m_base, _) = parse_threshold_rule(model_name);
-        if m_base.is_empty() {
+        let (original_base, _) = parse_threshold_rule(model_name);
+        if original_base.is_empty() {
             return Err(format!(
                 "模型名稱為空，無法估算成本。來源模型：{}",
+                model_name
+            ));
+        }
+
+        // `config.yaml` 的別名：直接改用目標模型計價，等同該模型的完整價格規則。
+        let alias_target = self.resolve_alias(&original_base);
+        let m_base = match alias_target {
+            Some(target) => parse_threshold_rule(target).0,
+            None => original_base,
+        };
+        if m_base.is_empty() {
+            return Err(format!(
+                "別名目標為空，無法估算成本。來源模型：{}",
                 model_name
             ));
         }
@@ -406,7 +584,12 @@ impl PreparedPricingRules {
             let output_cost = (output as f64 / 1_000_000.0) * r.output_price;
             Ok(input_cost + cache_cost + cache_write_5m_cost + cache_write_1h_cost + output_cost)
         } else {
-            Err(format!("找不到可用的模型價格規則：{}", model_name))
+            match alias_target {
+                Some(target) => Err(format!(
+                    "找不到可用的模型價格規則：{model_name}（別名目標「{target}」也沒有對應的價格規則）"
+                )),
+                None => Err(format!("找不到可用的模型價格規則：{}", model_name)),
+            }
         }
     }
 }
@@ -1776,5 +1959,128 @@ mod tests {
                 "unexpected {model_name} cached input cost: {cached}"
             );
         }
+    }
+    fn price_rule(name: &str, input: f64, cache: f64, output: f64) -> PricingRule {
+        PricingRule {
+            model_name: name.to_string(),
+            input_price: input,
+            cache_input_price: cache,
+            output_price: output,
+        }
+    }
+
+    #[test]
+    fn aliases_price_decorated_model_names_like_their_target() {
+        let prepared = PreparedPricingRules::from_rules_with_aliases(
+            vec![price_rule("GPT-5.1", 1.25, 0.125, 10.0)],
+            vec![("duotifydev".to_string(), "GPT-5.1".to_string())],
+        );
+
+        for model_name in ["duotify-dev", "duotify-dev:1017", "Duotify Dev · low"] {
+            let cost = prepared
+                .calculate_cost(model_name, 1_000_000, 0, 0, 0, 0)
+                .unwrap_or_else(|error| panic!("{model_name} should resolve: {error}"));
+            assert!(
+                (cost - 1.25).abs() < 1e-9,
+                "unexpected alias cost for {model_name}: {cost}"
+            );
+        }
+
+        let error = prepared
+            .calculate_cost("still-unpriced", 1_000_000, 0, 0, 0, 0)
+            .unwrap_err();
+        assert_eq!(error, "找不到可用的模型價格規則：still-unpriced");
+    }
+
+    #[test]
+    fn alias_target_without_pricing_rules_reports_both_names() {
+        let prepared = PreparedPricingRules::from_rules_with_aliases(
+            Vec::new(),
+            vec![("duotifydev".to_string(), "missing-target".to_string())],
+        );
+        let error = prepared
+            .calculate_cost("duotify-dev", 1_000_000, 0, 0, 0, 0)
+            .unwrap_err();
+        assert!(error.contains("duotify-dev"), "{error}");
+        assert!(error.contains("missing-target"), "{error}");
+    }
+
+    #[test]
+    fn longest_alias_key_wins_for_overlapping_names() {
+        let prepared = PreparedPricingRules::from_rules_with_aliases(
+            vec![
+                price_rule("GPT-5.1", 1.25, 0.125, 10.0),
+                price_rule("GLM 5", 0.50, 0.05, 1.00),
+            ],
+            vec![
+                ("duotify".to_string(), "GLM 5".to_string()),
+                ("duotifydev".to_string(), "GPT-5.1".to_string()),
+            ],
+        );
+
+        let specific = prepared
+            .calculate_cost("duotify-dev:1017", 1_000_000, 0, 0, 0, 0)
+            .unwrap();
+        assert!(
+            (specific - 1.25).abs() < 1e-9,
+            "unexpected cost: {specific}"
+        );
+        let generic = prepared
+            .calculate_cost("duotify", 1_000_000, 0, 0, 0, 0)
+            .unwrap();
+        assert!((generic - 0.50).abs() < 1e-9, "unexpected cost: {generic}");
+    }
+
+    #[test]
+    fn claude_aliases_keep_cache_write_pricing() {
+        let prepared = PreparedPricingRules::from_rules_with_aliases(
+            vec![price_rule("Claude Opus 5", 5.0, 0.5, 25.0)],
+            vec![("my-opus".to_string(), "Claude Opus 5".to_string())],
+        );
+
+        let via_alias = prepared
+            .calculate_cost("my-opus", 0, 0, 0, 1_000_000, 0)
+            .unwrap();
+        assert!(
+            (via_alias - 6.25).abs() < 1e-9,
+            "unexpected cost: {via_alias}"
+        );
+        let direct = prepared
+            .calculate_cost("claude-opus-5", 0, 0, 0, 1_000_000, 0)
+            .unwrap();
+        assert!((direct - 6.25).abs() < 1e-9, "unexpected cost: {direct}");
+    }
+
+    #[test]
+    fn custom_rules_replace_csv_threshold_variants() {
+        let base = vec![
+            price_rule("Grok 4.5 (<200k)", 2.0, 0.3, 6.0),
+            price_rule("Grok 4.5 (>200k)", 4.0, 0.6, 12.0),
+            price_rule("Grok 4.5 Fast", 10.0, 1.0, 20.0),
+        ];
+        let merged = merge_pricing_rules(base, &[price_rule("Grok 4.5", 0.5, 0.05, 1.0)]);
+
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        assert_eq!(merged[0].model_name, "Grok 4.5");
+
+        let prepared = PreparedPricingRules::from_rules(merged);
+        // 長上下文請求原本會落到 CSV 的門檻規則，自訂價必須勝出。
+        let cost = prepared
+            .calculate_cost("grok-4.5", 1_000_000, 1_000_000, 0, 0, 0)
+            .unwrap();
+        assert!((cost - 1.5).abs() < 1e-9, "unexpected cost: {cost}");
+        // 名稱相近但不同的模型不受影響。
+        assert!(prepared
+            .rules
+            .iter()
+            .any(|rule| rule.model_name == "Grok 4.5 Fast"));
+    }
+
+    #[test]
+    fn merging_without_custom_rules_keeps_every_rule() {
+        let base = vec![price_rule("GPT-5.1", 1.25, 0.125, 10.0)];
+        let merged = merge_pricing_rules(base, &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].model_name, "GPT-5.1");
     }
 }

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::db::{self, UsageDayExportRecord};
-use crate::pricing::load_pricing_entries;
 
 #[derive(Serialize)]
 struct UsageDayExportResponse {
@@ -60,7 +59,7 @@ pub async fn get_pricing(Path(assistant): Path<String>) -> impl IntoResponse {
             .into_response();
     }
 
-    match tokio::task::spawn_blocking(load_pricing_entries).await {
+    match tokio::task::spawn_blocking(crate::pricing::load_pricing_table_entries).await {
         Ok(entries) => Json(entries).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

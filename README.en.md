@@ -610,6 +610,36 @@ additional_sources:
 Extra Cursor roots can include that computer's `state.vscdb` (copied from `User/globalStorage/`) for model metadata. Extra MiniMax Code roots use their own `sqlite/runtime-state.sqlite`. Primary sources still honor `CURSOR_STATE_DB` and `MCODE_STATE_DB`.
 
 
+<a id="custom-model-pricing"></a>
+
+#### Custom model pricing: models missing from pricing.csv
+
+Add `pricing.models` to the same `config.yaml` to give a rate to models that `pricing.csv` does not cover (local models, in-house aliases such as `duotify-dev`), or to declare that a model costs the same as an existing one. This removes the `計算成本失敗: ... 找不到可用的模型價格規則` warning.
+
+```yaml
+pricing:
+  models:
+    # 1) Explicit rates in USD per 1M tokens
+    qwen3-coder-local:
+      input: 0.20
+      cache_input: 0.02   # optional, defaults to 0
+      output: 0.80
+    # 2) Same price as an existing model: inherits its full rules,
+    #    including long-context tiers and cache-write rates
+    duotify-dev: 'GPT-5.5'
+```
+
+- **Units**: `input`, `cache_input`, and `output` are USD per 1M tokens. `input` and `output` are required; `0` means free and also silences the warning.
+- **Name matching ignores case and punctuation**: `duotify-dev`, `Duotify Dev`, `duotify-dev:1017`, and `duotify-dev · low` all match one entry; when both `duotify` and `duotify-dev` are defined, the longer key wins.
+- **Aliases win over pricing.csv**: the alias rewrites the model name before pricing, so the target model's long-context tiers and Claude cache-write rates apply too. Alias matching is substring-based (the longer key wins), so decorated names such as `:1017`, `-high`, or ` · low` still match; avoid very short or generic aliases that could capture unrelated models.
+- **Overriding a bundled model**: when a custom name matches a `pricing.csv` model, the custom rate replaces all of that model's tiered rules.
+- **Configuration errors only warn**: invalid or incomplete entries are skipped with a `⚠️` log line while the remaining entries still apply; the server and dashboard keep working.
+- **The file name is `config.yaml`**: `config.yml` is not read.
+- **No restart needed**: pricing and the cost table reload the file on every request, so saving and refreshing the page is enough. Costs are computed on read, so historical data picks up the new rates automatically.
+- **Where it appears**: the cost table labels custom rates `config.yaml 自訂` and aliases `config.yaml 別名`; the startup log lists how many entries were loaded and the config path.
+- **Precedence**: a provider-reported actual cost (`reported_cost_usd`) still wins over these estimated rates.
+
+
 > **The default binding is `0.0.0.0`, so other devices on the same local network may connect to the dashboard. For local-only browsing, set `HOST` to `127.0.0.1`.**
 
 Example:

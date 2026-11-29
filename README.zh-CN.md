@@ -610,6 +610,35 @@ additional_sources:
 Cursor 额外根目录可放入该电脑的 `state.vscdb`（原位于 `User/globalStorage/`）以补充模型信息。MiniMax Code 额外根目录使用自己的 `sqlite/runtime-state.sqlite`。主要来源仍遵循 `CURSOR_STATE_DB` 和 `MCODE_STATE_DB`。
 
 
+<a id="custom-model-pricing"></a>
+
+#### 自定义模型价格：pricing.csv 未收录的模型
+
+在同一份 `config.yaml` 加入 `pricing.models`，即可为 `pricing.csv` 未收录的模型（本地模型、公司内部别名，例如 `duotify-dev`）指定单价，或声明「等同于某个现有模型」，避免出现 `计算成本失败: ... 找不到可用的模型价格规则` 的警告。
+
+```yaml
+pricing:
+  models:
+    # 1) 直接指定单价（每 1M tokens 的美金价格）
+    qwen3-coder-local:
+      input: 0.20
+      cache_input: 0.02   # 选填，默认 0
+      output: 0.80
+    # 2) 等同于现有模型的价格：沿用该模型的完整规则（含长上下文分段与缓存写入）
+    duotify-dev: 'GPT-5.5'
+```
+
+- **单价单位**：`input`、`cache_input`、`output` 均为「每 1M tokens 的美金价格」。`input` 与 `output` 必填，可填 `0` 表示免费并同时消除警告。
+- **名称比对忽略大小写与符号**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev · low` 都会命中同一条设置；同时设置 `duotify` 与 `duotify-dev` 时，较长的键优先。
+- **别名优先于 pricing.csv**：别名会把模型名改写为目标模型再计价，因此目标模型的长上下文分段与 Claude 缓存写入费率都一并沿用。别名采用子字符串比对（较长的键优先），可吸收 `:1017`、`-high`、` · low` 等装饰后缀；请避免使用过短或过于通用的别名，以免误命中其他模型。
+- **同名覆盖**：自定义名称与 `pricing.csv` 的模型相同时，自定义价格会整组取代该模型的所有分段规则。
+- **设置错误只警告不中断**：格式错误或缺字段的项目会跳过并在日志以 `⚠️` 提示，其余有效项目照常生效，服务与看板不受影响。
+- **文件名固定为 `config.yaml`**：`config.yml` 不会被读取。
+- **不用重新启动**：计价与「费用标准」表格每次查询都会重新读取设置，保存后刷新页面即可。费用在读取时计算，历史数据也会自动套用新价格。
+- **显示位置**：「费用标准」表格把自定义价格标示为 `config.yaml 自訂`、别名标示为 `config.yaml 別名`；启动日志也会列出实际加载的笔数与设置文件路径。
+- **优先顺序**：供应商回报的实际费用（`reported_cost_usd`）仍优先于这里的估算价格。
+
+
 > **默认绑定 `0.0.0.0`，同一局域网内的其他设备可能连接到看板。只需在本机浏览时，请将 `HOST` 设置为 `127.0.0.1`。**
 
 示例：
