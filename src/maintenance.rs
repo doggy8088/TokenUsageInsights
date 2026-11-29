@@ -652,6 +652,23 @@ mod tests {
         conn
     }
 
+    /// 建立真實存在的暫存目錄，並回傳 `absolute_root` 正規化後的路徑。
+    ///
+    /// `--source-dir` 的比對基準是 `absolute_root`，而 production 的 `transcript_path`
+    /// 也都是真實絕對路徑。若測試改寫死 POSIX 字串（`/tmp/...`），Windows 上
+    /// `Path::is_absolute()` 回 false，`absolute_root` 會把它接上 cwd，前綴比對就
+    /// 永遠對不上，測試會以和平常不同的原因失敗。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("tui-maint-{}-{unique}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        absolute_root(&dir)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_row(
         conn: &Connection,
@@ -880,10 +897,12 @@ mod tests {
     #[test]
     fn rows_mode_source_dir_scope_deletes_only_that_root() {
         let mut conn = test_conn();
-        let old = "/tmp/insights-old-root";
-        let new = "/tmp/insights-new-root";
-        register_dir(&conn, "antigravity", "antigravity", "key-old", old);
-        register_dir(&conn, "antigravity", "antigravity", "key-new", new);
+        let old_root = temp_dir("old-root");
+        let new_root = temp_dir("new-root");
+        let old = old_root.to_string_lossy().to_string();
+        let new = new_root.to_string_lossy().to_string();
+        register_dir(&conn, "antigravity", "antigravity", "key-old", &old);
+        register_dir(&conn, "antigravity", "antigravity", "key-new", &new);
         insert_row(
             &conn,
             "antigravity",
@@ -915,7 +934,7 @@ mod tests {
 
         let scope = ResetScope {
             assistants: Some(vec!["antigravity".to_string()]),
-            source_dir: Some(PathBuf::from(old)),
+            source_dir: Some(old_root.clone()),
         };
         let report = reset_cached_usage(&mut conn, ResetMode::Rows, &scope, false)
             .expect("scoped rows reset should succeed");
@@ -934,17 +953,32 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(registered, vec!["key-new".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&old_root);
+        let _ = std::fs::remove_dir_all(&new_root);
     }
 
     #[test]
     fn sibling_directory_prefix_is_not_matched() {
         let mut conn = test_conn();
+        // `root-b` 與 `root-bc` 必須是同一層的兄弟目錄，才能驗證「只比前綴字串」
+        // 會誤刪兄弟目錄的問題。
+        let parent = temp_dir("sibling-parent");
+        let inside_root = parent.join("root-b");
+        let sibling_root = parent.join("root-bc");
+        std::fs::create_dir_all(&inside_root).unwrap();
+        std::fs::create_dir_all(&sibling_root).unwrap();
+        let inside_root = absolute_root(&inside_root);
+        let sibling_root = absolute_root(&sibling_root);
+        let inside = inside_root.to_string_lossy().to_string();
+        let sibling = sibling_root.to_string_lossy().to_string();
+
         insert_row(
             &conn,
             "claude",
             "legacy",
             "sess-inside",
-            Some("/tmp/root-b/projects/p/a.jsonl"),
+            Some(&format!("{inside}/projects/p/a.jsonl")),
             None,
             None,
         );
@@ -953,20 +987,22 @@ mod tests {
             "claude",
             "legacy",
             "sess-sibling",
-            Some("/tmp/root-bc/projects/p/b.jsonl"),
+            Some(&format!("{sibling}/projects/p/b.jsonl")),
             None,
             None,
         );
 
         let scope = ResetScope {
             assistants: Some(vec!["claude".to_string()]),
-            source_dir: Some(PathBuf::from("/tmp/root-b")),
+            source_dir: Some(inside_root.clone()),
         };
         let report = reset_cached_usage(&mut conn, ResetMode::Rows, &scope, false)
             .expect("scoped rows reset should succeed");
 
         assert_eq!(report.usage_rows_deleted, 1);
         assert_eq!(session_ids(&conn), vec!["sess-sibling".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
