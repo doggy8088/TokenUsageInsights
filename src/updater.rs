@@ -35,7 +35,7 @@ pub enum ShutdownReason {
 }
 
 #[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
+pub(crate) fn is_process_alive(pid: u32) -> bool {
     let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
     if res == 0 {
         true
@@ -46,7 +46,7 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+pub(crate) fn is_process_alive(pid: u32) -> bool {
     let output = std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output();
@@ -60,7 +60,7 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn is_process_alive(_pid: u32) -> bool {
+pub(crate) fn is_process_alive(_pid: u32) -> bool {
     false
 }
 

@@ -477,7 +477,7 @@ This triggers a full incremental sync of local logs.
 
 Starting with v0.9.0, the dashboard and CLI share the `token-usage-insights` executable. Run it without arguments to start the dashboard, or use `export`, `export-all`, or `import`. The main command and subcommands support `--help` and `-h`; older installations need an update or a source build.
 
-`--agent` specifies the assistant (`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse`).
+`--agent` specifies the assistant (`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`).
 
 ### Use the CLI from source
 
@@ -503,6 +503,8 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights update --help
 ./target/release/token-usage-insights export --help
 ./target/release/token-usage-insights import --help
+./target/release/token-usage-insights sources --help
+./target/release/token-usage-insights reset --help
 
 # Check for new releases (Note: development checkouts only support --check; direct update is blocked to protect source trees. Use token-usage-insights update after standard installation)
 ./target/release/token-usage-insights update --check
@@ -517,6 +519,53 @@ The data format matches the frontend and contains these fields:
 - `records` (each record has `import_source_id`)
 
 `import_source_id` forms a unique key together with `assistant_type`. Re-importing the same record is detected as a duplicate and skipped automatically, so it is not written to the database twice.
+
+### Source diagnostics and cache reset (`sources` / `reset`)
+
+`sources` is a read-only diagnostic command. It lists every source root each agent actually reads, its row and session counts, whether the directory still exists, and whether it is still configured:
+
+```bash
+./target/release/token-usage-insights sources
+./target/release/token-usage-insights sources --agent claude --verbose
+```
+
+```text
+Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
+claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
+claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
+
+Rows outside every configured root (still counted in usage):
+  claude       2 directories / 3 rows (add --verbose to list them)
+```
+
+- `Configured no` means the path is no longer in `config.yaml` or a platform default. Its rows still exist but will never be updated again.
+- `Registered yes` means the directory comes from `usage_source_directories` (Antigravity and Copilot App register their source directories).
+- A newly configured path with no data yet is still listed with `Rows 0`, which is the fastest way to confirm the new path is being read.
+
+`reset` resets the local cache. The mode decides what is deleted, and the command re-scans sources and rebuilds the search index afterwards by default:
+
+| Mode | Deletes | Requires `--yes` |
+| --- | --- | --- |
+| `--mode cache` (default) | Transcript cursors only; **no rows** | No |
+| `--mode rows` | Locally collected rows; imports and import batches are kept | Yes |
+| `--mode all` | Locally collected rows plus imported rows and import batches | Yes |
+
+```bash
+# After changing a source path: re-read transcripts and fix old session details (no data loss)
+./target/release/token-usage-insights reset --agent claude --mode cache
+
+# Dry run first to see how many rows would be deleted
+./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
+
+# Remove leftovers of one specific old source directory
+./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
+```
+
+- `cache` keeps hook cursors (`usage-YYYY-MM-DD.jsonl`). Clearing a cursor while keeping rows would let the next read write the already-split daily aggregate back as extra rows, so hook cursors are only cleared by `rows` / `all`.
+- Every mode keeps `migration:%` one-shot migration gates, so no data-repair migration is re-triggered by accident.
+- `--source-dir` only works with `--mode rows`; when the directory has no registered source you must also pass `--agent`.
+- Reset is refused while the dashboard service is running; stop it first or pass `--force` (the dashboard will briefly show incomplete data).
+- Back up `token_usage_insights.db` (including `-wal` and `-shm`) before running `rows` / `all`.
 
 * * *
 
@@ -986,6 +1035,20 @@ Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
 ```
+
+### Changing a data source folder path
+
+Whether usage is counted twice after a path change depends on whether the agent's row identity includes the directory:
+
+| Agent | After a path change | What to do |
+| --- | --- | --- |
+| Claude Code, Codex, Cursor, Copilot Chat (VS Code) | **No** double counting. Row identity uses only the session or rollout file name, so a new path overwrites the same rows. | Old session details may stop opening when the primary source moves; fix it with `reset --agent <name> --mode cache`. |
+| Antigravity (CLI / App), Copilot App, Copilot per-call rows | **Yes**, usage is counted twice. These rows carry the directory in `source_dir_key`, so rows from the old path are never removed by a sync of the new path. | Inspect with `sources`, then remove leftovers with `reset --agent <name> --mode rows --source-dir <old path> --yes`. |
+| Grok, Pi, OMP, Muse, MiniMax Code | No double counting, but the sync reports a unique-key conflict and keeps retrying. | Rebuild with `reset --agent <name> --mode rows --yes`. |
+
+`sources` lists rows that are no longer under any configured root under "Rows outside every configured root" — that is exactly the leftover data worth cleaning after a path change.
+
+Manual alternative: stop the service and delete `~/.token-usage-insights/token_usage_insights.db` (plus `-wal` and `-shm`). This also discards **imported data** and import batches, which exist nowhere else, so run `export-all` first.
 
 ### Status Line script cannot run (Copilot CLI or optional legacy Antigravity collector)
 

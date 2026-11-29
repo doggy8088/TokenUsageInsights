@@ -22,6 +22,7 @@ mod copilot;
 mod db;
 mod grok;
 mod handlers;
+mod maintenance;
 mod mcode;
 mod muse;
 mod omp;

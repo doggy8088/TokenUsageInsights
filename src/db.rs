@@ -3375,6 +3375,75 @@ pub(crate) fn get_usage_source_directory(
         .transpose()
 }
 
+/// 列出所有已登錄的來源目錄，供 `sources` 診斷與 `reset --source-dir` 使用。
+///
+/// 回傳 `(assistant_type, source_kind, source_dir_key, 實際目錄)`。`source_dir_key`
+/// 必須原樣保留：各 collector 產生 key 的方式不同（Antigravity 用 `absolute_root`、
+/// Copilot App 用 `canonicalize`），自行重算可能得到不同的 hex。
+pub(crate) fn list_usage_source_directories(
+    conn: &Connection,
+) -> Result<Vec<(String, String, String, PathBuf)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT assistant_type, source_kind, source_dir_key, dir_path
+             FROM usage_source_directories
+             ORDER BY assistant_type, source_kind, source_dir_key",
+        )
+        .map_err(|error| format!("查詢使用量來源目錄失敗: {error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .map_err(|error| format!("查詢使用量來源目錄失敗: {error}"))?;
+    let mut directories = Vec::new();
+    for row in rows {
+        let (assistant, kind, key, encoded) =
+            row.map_err(|error| format!("讀取使用量來源目錄失敗: {error}"))?;
+        let directory = decode_registered_path(encoded)
+            .ok_or_else(|| "已登錄的使用量來源目錄格式無效".to_string())?;
+        directories.push((assistant, kind, key, directory));
+    }
+    Ok(directories)
+}
+
+/// 把 `sync_state.filename` 游標鍵對應到擁有它的 assistant。
+///
+/// `migration:` 是一次性資料修復閘門而非游標，未辨識的前綴也回傳 `None`，
+/// 這樣 `reset --agent …` 絕不會誤刪其他 collector 的游標。`reset --all-agents`
+/// 不依賴這張表：它只保留 `migration:` 與（cache 模式的）hook 游標，其餘全清，
+/// 因此未來新增 collector 時也不會被漏清。
+pub(crate) fn sync_state_owner(filename: &str) -> Option<&'static str> {
+    if filename.starts_with("migration:") {
+        return None;
+    }
+    let mut parts = filename.split(':');
+    let prefix = parts.next()?;
+    Some(match prefix {
+        "antigravity" | "antigravity_app" => "antigravity",
+        "copilot" | "copilot-app-transcript" | "copilot-cli-transcript" | "vscode" => "copilot",
+        // `sync:` 命名空間目前只用於 Copilot App / Copilot CLI 的游標與 pending 標記，
+        // 仍逐一比對第二段，避免未來新增其他 agent 的 `sync:` 鍵時被誤判。
+        "sync" => match parts.next()? {
+            "copilot_app" | "copilot_app_transcript" | "copilot_cli_agents" => "copilot",
+            _ => return None,
+        },
+        "cursor" | "cursor-agent-kv" | "cursor-composer-data" => "cursor",
+        "codex" => "codex",
+        "claude" => "claude",
+        "grok" => "grok",
+        "pi" => "pi",
+        "omp" => "omp",
+        "muse" => "muse",
+        "mcode" => "mcode",
+        _ => return None,
+    })
+}
+
 #[cfg(unix)]
 fn encode_registered_path(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -28659,5 +28728,236 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reimported, 1, "同一筆匯出記錄不得被重插成兩列雙計");
+    }
+
+    // --- 更換資料來源資料夾路徑的回歸測試 -------------------------------
+    //
+    // 這些測試直接回答「換路徑會不會重複計算過去用量」。列身分不含路徑的
+    // collector（Claude / Codex / Cursor）換路徑必須是「搬移」而不是「再算一次」。
+
+    fn claude_session_fixture(session_id: &str) -> String {
+        format!(
+            concat!(
+                "{{\"type\":\"user\",\"sessionId\":\"{sid}\",\"timestamp\":\"2026-10-08T01:00:00Z\",",
+                "\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+                "{{\"type\":\"assistant\",\"sessionId\":\"{sid}\",\"timestamp\":\"2026-10-08T01:00:05Z\",",
+                "\"uuid\":\"m1\",\"requestId\":\"req_main\",\"message\":{{\"id\":\"msg_main\",",
+                "\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",",
+                "\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}],",
+                "\"usage\":{{\"input_tokens\":100,\"cache_creation_input_tokens\":0,",
+                "\"cache_read_input_tokens\":0,\"output_tokens\":20}}}}}}\n"
+            ),
+            sid = session_id
+        )
+    }
+
+    fn count_agent_rows(conn: &Connection, assistant: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM usage_entries WHERE assistant_type = ?",
+            params![assistant],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn sum_agent_delta_total(conn: &Connection, assistant: &str) -> i64 {
+        conn.query_row(
+            "SELECT COALESCE(SUM(delta_total), 0) FROM usage_entries WHERE assistant_type = ?",
+            params![assistant],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn distinct_transcripts(conn: &Connection, assistant: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT transcript_path FROM usage_entries
+                 WHERE assistant_type = ? AND transcript_path IS NOT NULL",
+            )
+            .unwrap();
+        stmt.query_map(params![assistant], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn claude_sync_from_a_new_root_replaces_rows_instead_of_duplicating() {
+        let session_id = "8f1d2c3b-4a59-4e6d-8b71-2c3d4e5f6a7b";
+        let content = claude_session_fixture(session_id);
+        let root_a = temp_jsonl_path("claude-moved-root-a").with_extension("");
+        let root_b = temp_jsonl_path("claude-moved-root-b").with_extension("");
+        for root in [&root_a, &root_b] {
+            let dir = root.join("projects").join("demo-project");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{session_id}.jsonl")), &content).unwrap();
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_claude_usage_logs_from(&mut conn, &root_a).unwrap();
+        let rows_a = count_agent_rows(&conn, "claude");
+        let total_a = sum_agent_delta_total(&conn, "claude");
+        assert_eq!(rows_a, 1);
+        assert!(
+            distinct_transcripts(&conn, "claude")[0].starts_with(root_a.to_string_lossy().as_ref())
+        );
+
+        sync_claude_usage_logs_from(&mut conn, &root_b).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "claude"),
+            rows_a,
+            "Claude 換路徑必須搬移列，不可重複計算"
+        );
+        assert_eq!(sum_agent_delta_total(&conn, "claude"), total_a);
+
+        let transcripts = distinct_transcripts(&conn, "claude");
+        assert_eq!(transcripts.len(), 1);
+        assert!(
+            Path::new(&transcripts[0]).starts_with(&root_b),
+            "換路徑後 transcript_path 應指向新根目錄，實際為 {}",
+            transcripts[0]
+        );
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
+
+    #[test]
+    fn codex_sync_from_a_new_root_keeps_one_copy_per_rollout() {
+        let file_name = "rollout-2026-09-11T00-06-46-moved.jsonl";
+        let content = format!(
+            "{}\n{}\n",
+            codex_session_meta("moved-session"),
+            codex_token_count_event("2026-09-10T16:06:50.000Z", 100, 20, 10)
+        );
+        let root_a = temp_jsonl_path("codex-moved-root-a").with_extension("");
+        let root_b = temp_jsonl_path("codex-moved-root-b").with_extension("");
+        for root in [&root_a, &root_b] {
+            let dir = root.join("sessions").join("2026").join("09").join("11");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file_name), &content).unwrap();
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root_a)).unwrap();
+        let rows_a = count_agent_rows(&conn, "codex");
+        let total_a = sum_agent_delta_total(&conn, "codex");
+        assert_eq!(rows_a, 1);
+
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root_b)).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "codex"),
+            rows_a,
+            "Codex 換路徑必須以 rollout 身分收斂成同一份"
+        );
+        assert_eq!(sum_agent_delta_total(&conn, "codex"), total_a);
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
+
+    #[test]
+    fn cursor_sync_from_a_new_root_replaces_rows() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old_state_db = std::env::var("CURSOR_STATE_DB").ok();
+
+        let content = concat!(
+            "{\"role\":\"user\",\"message\":{\"content\":\"第一條提示\"}}\n",
+            "{\"role\":\"assistant\",\"message\":{\"content\":\"收到\"}}\n"
+        );
+        let root_a = temp_jsonl_path("cursor-moved-root-a").with_extension("");
+        let root_b = temp_jsonl_path("cursor-moved-root-b").with_extension("");
+        for root in [&root_a, &root_b] {
+            let dir = root.join("projects").join("demo-project");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cursor-moved-session.jsonl"), content).unwrap();
+        }
+
+        // 不讓測試讀取使用者真實的 Cursor 狀態資料庫。
+        let absent_state_db = root_a.join("absent-state.vscdb");
+        std::env::set_var("CURSOR_STATE_DB", &absent_state_db);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_cursor_usage_logs(&mut conn, &root_a).unwrap();
+        let rows_a = count_agent_rows(&conn, "cursor");
+        let total_a = sum_agent_delta_total(&conn, "cursor");
+        assert_eq!(rows_a, 1);
+
+        sync_cursor_usage_logs(&mut conn, &root_b).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "cursor"),
+            rows_a,
+            "Cursor 換路徑必須以 session_id 覆蓋，不可重複計算"
+        );
+        assert_eq!(sum_agent_delta_total(&conn, "cursor"), total_a);
+        assert!(
+            distinct_transcripts(&conn, "cursor")[0].starts_with(root_b.to_string_lossy().as_ref())
+        );
+
+        match old_state_db {
+            Some(value) => std::env::set_var("CURSOR_STATE_DB", value),
+            None => std::env::remove_var("CURSOR_STATE_DB"),
+        }
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
+
+    #[test]
+    fn grok_sync_from_a_new_root_never_double_counts() {
+        let content = concat!(
+            "{\"timestamp\":1710000000,\"params\":{\"update\":{\"sessionUpdate\":\"turn_started\",\"turn_number\":0}}}\n",
+            "{\"timestamp\":1710000001,\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"text\":\"sync\"}}}}\n",
+            "{\"timestamp\":1710000002,\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"input_tokens\":80,\"cache_read_input_tokens\":20,\"output_tokens\":20,\"total_tokens\":120},\"total_cost_usd\":0.00024}}}\n"
+        );
+        let root_a = temp_jsonl_path("grok-moved-root-a").with_extension("");
+        let root_b = temp_jsonl_path("grok-moved-root-b").with_extension("");
+        for root in [&root_a, &root_b] {
+            let session_dir = root.join("sessions").join("work").join("grok-session");
+            fs::create_dir_all(&session_dir).unwrap();
+            fs::write(
+                session_dir.join("summary.json"),
+                r#"{"info":{"cwd":"/tmp/grok-project"},"current_model_id":"grok-4.5"}"#,
+            )
+            .unwrap();
+            fs::write(session_dir.join("updates.jsonl"), content).unwrap();
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_grok_usage_logs(&mut conn, &root_a).unwrap();
+        let rows_a = count_agent_rows(&conn, "grok");
+        let total_a = sum_agent_delta_total(&conn, "grok");
+        assert_eq!(rows_a, 1);
+        assert_eq!(total_a, 120);
+
+        // Grok 只按 transcript_path 刪除，換根目錄後新寫入會撞
+        // uidx_assistant_source_session_turn。重點是「不會重複計算」：
+        // 舊列原封不動，交易 rollback，游標留在清空狀態持續重試。
+        let moved = sync_grok_usage_logs(&mut conn, &root_b);
+        assert_eq!(
+            count_agent_rows(&conn, "grok"),
+            rows_a,
+            "Grok 換路徑不可產生重複列"
+        );
+        assert_eq!(
+            sum_agent_delta_total(&conn, "grok"),
+            total_a,
+            "Grok 換路徑不可重複計算用量"
+        );
+        assert!(
+            moved.is_err(),
+            "Grok 換路徑應回報唯一索引衝突；若回傳 Ok 代表行為已改變，需同步修正文件敘述"
+        );
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
     }
 }

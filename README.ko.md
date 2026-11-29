@@ -477,7 +477,7 @@ GET /api/:assistant/sync
 
 v0.9.0부터 대시보드와 CLI는 `token-usage-insights` 실행 파일로 통합되었습니다. 인수 없이 실행하면 대시보드가 시작되며, `export`, `export-all`, `import` 하위 명령으로 데이터를 처리합니다. 각 명령은 `--help`와 `-h`를 지원합니다. 이전 설치는 업데이트하거나 소스에서 빌드해야 합니다.
 
-`--agent`는 어시스턴트(`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse`)를 지정합니다.
+`--agent`는 어시스턴트(`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`)를 지정합니다.
 
 ### 소스에서 CLI 사용
 
@@ -503,6 +503,8 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights update --help
 ./target/release/token-usage-insights export --help
 ./target/release/token-usage-insights import --help
+./target/release/token-usage-insights sources --help
+./target/release/token-usage-insights reset --help
 
 # 새 버전 확인 (참고: 개발 및 소스 디렉터리는 안전 보호로 인해 --check만 지원됩니다. 직접 업데이트는 거부되므로 설치 후 token-usage-insights update를 사용하세요)
 ./target/release/token-usage-insights update --check
@@ -517,6 +519,53 @@ cargo build --release --bin token-usage-insights
 - `records`(각 레코드에 `import_source_id`가 포함됨)
 
 `import_source_id`는 `assistant_type`과 함께 고유 키를 구성합니다. 같은 레코드를 다시 가져오면 중복으로 판정되어 자동으로 건너뛰므로 데이터베이스에 중복 기록되지 않습니다.
+
+### 소스 진단 및 캐시 초기화(`sources` / `reset`)
+
+`sources`는 읽기 전용 진단 명령입니다. 각 Agent가 실제로 읽는 소스 루트, 행 수와 세션 수, 디렉터리가 아직 존재하는지, 현재 설정에 포함되어 있는지를 나열합니다.
+
+```bash
+./target/release/token-usage-insights sources
+./target/release/token-usage-insights sources --agent claude --verbose
+```
+
+```text
+Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
+claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
+claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
+
+설정된 루트 밖의 행(사용량에는 계속 집계됨):
+  claude       2개 디렉터리 / 3개 행(--verbose로 목록 표시)
+```
+
+- `Configured no`는 해당 경로가 `config.yaml`이나 플랫폼 기본값에 더 이상 없음을 뜻합니다. 행은 남지만 더 이상 갱신되지 않습니다.
+- `Registered yes`는 해당 디렉터리가 `usage_source_directories`에서 왔음을 뜻합니다(Antigravity와 Copilot App이 소스 디렉터리를 등록합니다).
+- 새로 설정한 경로에 아직 데이터가 없어도 `Rows 0`으로 표시되므로 새 경로가 읽히는지 바로 확인할 수 있습니다.
+
+`reset`은 로컬 캐시를 초기화합니다. 모드에 따라 삭제 범위가 달라지며, 실행 후 기본적으로 소스를 다시 스캔하고 검색 인덱스를 재구성합니다.
+
+| 모드 | 삭제 범위 | `--yes` 필요 |
+| --- | --- | --- |
+| `--mode cache`(기본) | 트랜스크립트 커서만 정리. **행은 삭제하지 않음** | 불필요 |
+| `--mode rows` | 로컬에서 수집한 행. 가져온 데이터와 배치는 유지 | 필요 |
+| `--mode all` | 로컬 행과 함께 가져온 행 및 가져오기 배치도 삭제 | 필요 |
+
+```bash
+# 소스 경로 변경 후: 트랜스크립트를 다시 읽어 이전 세션 상세를 복구(데이터 삭제 없음)
+./target/release/token-usage-insights reset --agent claude --mode cache
+
+# 먼저 시험 실행으로 삭제될 행 수 확인
+./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
+
+# 특정 이전 소스 디렉터리의 잔여 행만 삭제
+./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
+```
+
+- `cache`는 hook 커서(`usage-YYYY-MM-DD.jsonl`)를 유지합니다. 행을 남긴 채 커서만 지우면 이미 분할된 일별 집계가 다시 기록되어 중복 집계가 되므로, hook 커서는 `rows` / `all`에서만 삭제합니다.
+- 모든 모드에서 `migration:%` 일회성 마이그레이션 게이트는 유지되어 데이터 복구 마이그레이션이 실수로 다시 실행되지 않습니다.
+- `--source-dir`은 `--mode rows`와만 함께 쓸 수 있습니다. 등록된 소스가 없는 디렉터리라면 `--agent`도 지정해야 합니다.
+- 대시보드 서비스가 실행 중이면 초기화를 거부합니다. 먼저 중지하거나 `--force`를 지정하세요(대시보드가 잠시 불완전한 데이터를 표시합니다).
+- `rows` / `all` 실행 전에 `token_usage_insights.db`(`-wal`, `-shm` 포함)를 백업하세요.
 
 * * *
 
@@ -986,6 +1035,20 @@ Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
 ```
+
+### 데이터 소스 폴더 경로 변경
+
+경로를 바꾼 뒤 사용량이 중복 집계되는지는 해당 Agent의 행 식별자에 디렉터리가 포함되는지에 따라 달라집니다.
+
+| Agent | 경로 변경 후 | 권장 조치 |
+| --- | --- | --- |
+| Claude Code, Codex, Cursor, Copilot Chat(VS Code) | **중복 집계되지 않습니다**. 행 식별자는 세션 또는 rollout 파일 이름만 사용하므로 새 경로는 같은 행을 덮어씁니다. | 기본 소스 경로를 바꾼 뒤 이전 세션 상세가 열리지 않으면 `reset --agent <name> --mode cache`로 복구합니다. |
+| Antigravity(CLI / App), Copilot App, Copilot의 호출 단위 행 | **중복 집계됩니다**. 이 행들은 `source_dir_key`에 디렉터리를 포함하므로 이전 경로의 행은 새 경로 동기화로 삭제되지 않습니다. | `sources`로 확인한 뒤 `reset --agent <name> --mode rows --source-dir <이전 경로> --yes`로 정리합니다. |
+| Grok, Pi, OMP, Muse, MiniMax Code | 중복 집계되지는 않지만 동기화가 고유 키 충돌을 보고하며 계속 재시도합니다. | `reset --agent <name> --mode rows --yes`로 재구성합니다. |
+
+`sources`는 설정된 어떤 루트에도 속하지 않는 행을 "설정된 루트 밖의 행"으로 표시합니다. 경로 변경 후 정리해야 할 잔여 데이터가 바로 여기에 나타납니다.
+
+수동 대안: 서비스를 중지하고 `~/.token-usage-insights/token_usage_insights.db`(`-wal`, `-shm` 포함)를 삭제합니다. 이 경우 **가져온 데이터**와 가져오기 배치도 사라지고 소스 쪽에는 사본이 없으므로, 먼저 `export-all`을 실행하세요.
 
 ### Status Line 스크립트를 실행할 수 없음 (Copilot CLI 또는 선택적인 기존 Antigravity 수집기)
 

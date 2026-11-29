@@ -477,7 +477,7 @@ GET /api/:assistant/sync
 
 从 v0.9.0 起，看板与 CLI 已整合为同一个 `token-usage-insights` 可执行文件。不带参数会启动看板，使用 `export`、`export-all`、`import` 子命令可操作数据；主命令与各子命令均支持 `--help`、`-h`。旧版需要更新或从源代码构建。
 
-`--agent` 用于指定助理（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse`）。
+`--agent` 用于指定助理（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`）。
 
 ### 从源代码使用 CLI
 
@@ -503,6 +503,8 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights update --help
 ./target/release/token-usage-insights export --help
 ./target/release/token-usage-insights import --help
+./target/release/token-usage-insights sources --help
+./target/release/token-usage-insights reset --help
 
 # 检查是否有新版本（注意：开发与源码目录受安全防护限制仅支持 --check；直接执行更新会被安全拒绝并退出，正式原地更新请在安装后使用 token-usage-insights update）
 ./target/release/token-usage-insights update --check
@@ -517,6 +519,53 @@ cargo build --release --bin token-usage-insights
 - `records`（每条记录都会有 `import_source_id`）
 
 `import_source_id` 会与 `assistant_type` 一起组成唯一键；重复导入同一条记录会被判定为重复并自动跳过，不会重复写入数据库。
+
+### 来源诊断与缓存重置（`sources` / `reset`）
+
+`sources` 是只读诊断命令，列出每个 Agent 实际读取的来源根目录、行数、session 数，以及该目录是否仍然存在、是否仍在当前设置中：
+
+```bash
+./target/release/token-usage-insights sources
+./target/release/token-usage-insights sources --agent claude --verbose
+```
+
+```text
+Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
+claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
+claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
+
+未设置路径（转录文件不在任何已设置根目录下，仍会计入用量）：
+  claude       2 个目录 / 3 行（加上 --verbose 列出）
+```
+
+- `Configured` 为 `no` 表示该路径已不在 `config.yaml` 或平台默认位置中，行仍然存在但不会再更新。
+- `Registered` 为 `yes` 表示该目录来自 `usage_source_directories`（Antigravity 与 Copilot App 会登录来源目录）。
+- 刚换到的新路径即使还没有任何数据，也会以 `Rows 0` 列出，用来确认新路径已被读取。
+
+`reset` 重置本机缓存，按模式决定删除范围，重置后默认重新扫描来源并重建搜索索引：
+
+| 模式 | 删除范围 | 需要 `--yes` |
+| --- | --- | --- |
+| `--mode cache`（默认） | 只清除转录同步游标，**不删除任何行** | 否 |
+| `--mode rows` | 删除本机收集的行，保留导入数据与导入批次 | 是 |
+| `--mode all` | 连导入的行与导入批次一起删除 | 是 |
+
+```bash
+# 更换数据来源路径后，重新读取转录文件并修复旧会话详情（不删数据）
+./target/release/token-usage-insights reset --agent claude --mode cache
+
+# 先试运行，确认会删除几行
+./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
+
+# 精准清除某个旧来源目录的残留行
+./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
+```
+
+- `cache` 模式会保留 hook 游标（`usage-YYYY-MM-DD.jsonl`）。若只清游标却保留行，重读旧 hook 文件会把已拆分成逐行的每日汇总再写回来，变成重复计算，因此 hook 游标只在 `rows` / `all` 模式一起清除。
+- 任何模式都会保留 `migration:%` 一次性迁移开关，不会误触发数据修复迁移。
+- `--source-dir` 只能搭配 `--mode rows`；若该目录没有对应的已登录来源，必须同时指定 `--agent`。
+- 看板服务仍在运行时默认拒绝重置，需先停止服务或加上 `--force`（看板会短暂显示不完整数据）。
+- 执行 `rows` / `all` 前建议先备份 `token_usage_insights.db`（含 `-wal`、`-shm`）。
 
 * * *
 
@@ -985,6 +1034,20 @@ Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
 ```
+
+### 更换数据来源文件夹路径
+
+换路径后会不会把过去的用量重复计算，取决于该 Agent 的行标识是否包含文件夹路径：
+
+| Agent | 换路径后 | 建议处理 |
+| --- | --- | --- |
+| Claude Code、Codex、Cursor、Copilot Chat（VS Code） | **不会**重复计算。行标识只用 session 或 rollout 文件名，换路径是覆盖同一批行。 | 主来源换路径后旧会话详情可能打不开，用 `reset --agent <name> --mode cache` 重新读取。 |
+| Antigravity（CLI / App）、Copilot App、Copilot 的逐行记录 | **会**重复计算。这些行的 `source_dir_key` 含文件夹路径，旧路径的行不会被新路径的同步清除。 | 先用 `sources` 确认旧路径，再用 `reset --agent <name> --mode rows --source-dir <旧路径> --yes` 精准清除。 |
+| Grok、Pi、OMP、Muse、MiniMax Code | 不会重复计算，但同步会报告唯一键冲突并持续重试。 | 用 `reset --agent <name> --mode rows --yes` 重建。 |
+
+`sources` 会把不再位于任何已设置根目录下的行列在「未设置路径」，那正是换路径后最需要处理的残留数据。
+
+手动备选：停止服务后直接删除 `~/.token-usage-insights/token_usage_insights.db`（含 `-wal`、`-shm`）。这会连同**导入数据**与导入批次一起消失，而来源端没有备份，执行前请先用 `export-all` 导出。
 
 ### Status Line 脚本无法执行 （Copilot CLI 或可选的旧版 Antigravity 收集器）
 

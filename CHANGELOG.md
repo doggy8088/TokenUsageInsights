@@ -14,6 +14,21 @@
 - **`--help` 內建 `config.yaml` 設定說明**：主說明新增「設定檔 (config.yaml)」段落，載明設定檔位置與讀取順序、`auto_update`、`update_check_interval`、`additional_sources` 的可用 agent 鍵，以及 `pricing.models` 的自訂單價與別名寫法，並附可直接套用的 YAML 範例、優先順序與「設定錯誤只警告」的行為說明，使用者不必先開文件就能完成設定。
 - **說明訊息首行顯示版本號**：`token-usage-insights --help` 首行改為 `Token 戰情室 v<版本>：看板、使用量匯入 / 匯出與自我更新`，`export`／`import`／`update` 的 `--help` 也以 `Token 戰情室 v<版本>` 開頭，回報問題時可直接確認版本，不必另外執行 `--version`。
 
+- **新增 `sources` 來源診斷指令**：唯讀列出每個 Agent 實際讀到的來源根目錄、筆數與 session 數，以及該目錄是否仍存在（`Exists`）、是否仍在目前的設定中（`Configured`）、是否來自來源目錄登錄（`Registered`）；不在任何已設定根目錄下的列會集中列為「未設定路徑」，加上 `--verbose` 可再展開目錄明細。剛換到的新路徑即使還沒有資料也會以 `Rows 0` 列出，是確認新路徑是否已被讀到最快的方法。
+- **新增 `reset` 快取重置指令與三種模式**：`cache`（預設）只清逐字稿同步游標後重建、不刪任何列，用來修復更換主來源路徑後打不開的舊會話明細；`rows` 刪除本機收集的列並保留匯入資料與匯入批次；`all` 連匯入的列與匯入批次一起刪除。支援 `--dry-run` 先試跑、`--source-dir` 精準清除單一舊來源目錄的殘留列、`--no-sync` 略過重建；`rows` / `all` 需 `--yes`，看板服務執行中預設拒絕並可用 `--force` 覆寫。
+- **五語系 README 補上換路徑的處理指引**：新增「來源診斷與快取重置」與疑難排查的「更換資料來源資料夾路徑」章節，說明哪些 Agent 換路徑不會重複計算（Claude Code、Codex、Cursor、Copilot Chat），哪些會重複計算（Antigravity、Copilot App、Copilot 逐筆列），以及各自對應的處置指令。
+
+### 資料影響
+
+- `reset` 在任何模式都會保留 `sync_state` 的 `migration:%` 一次性遷移閘門，不會因為清游標而誤觸資料修復遷移（例如未設定時會刪除全部 antigravity 列的 `migration:antigravity_user_request_names`）。
+- `cache` 模式保留 hook 游標（`usage-YYYY-MM-DD.jsonl`）。若只清游標卻保留列，重讀舊 hook 檔會把已拆分成逐筆的每日聚合再寫回來而重複計算，因此 hook 游標只在列確實被刪除的 `rows` / `all` 模式一起清除。
+- `cache` / `rows` 模式保留匯入資料與匯入批次，只有 `all` 模式會刪除；`--source-dir` 沿用 `usage_source_directories` 已登錄的 `source_dir_key`，不自行重算（Antigravity 用 `absolute_root`、Copilot App 用 `canonicalize`，重算可能得到不同的 key）。
+
+### 相容性
+
+- 新增的 `sources` / `reset` 都是本機 CLI 子命令，未新增 HTTP API 或前端按鈕，也不變更 `usage_entries` schema、collector 身分規則與匯出／匯入格式。
+- 既有 `export` / `export-all` / `import` / `update` 行為與離開碼維持不變；`reset` 沿用 0 成功、1 執行失敗、2 用法錯誤的慣例。
+
 ## [1.10.0] - 2026-11-25
 
 本次 minor release 讓看板同時收集 Antigravity 桌面 App 的原生會話，並與 Antigravity CLI 合併在同一個 Agent 下，以「CLI」與「App」標籤標示來源。

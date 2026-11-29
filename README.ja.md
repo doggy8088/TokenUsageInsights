@@ -477,7 +477,7 @@ GET /api/:assistant/sync
 
 v0.9.0 以降、ダッシュボードと CLI は `token-usage-insights` に統合されています。引数なしでダッシュボードを起動し、`export`、`export-all`、`import` でデータを操作できます。各コマンドは `--help` と `-h` に対応します。旧版では更新またはソースからのビルドが必要です。
 
-`--agent` はアシスタント（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse`）を指定します。
+`--agent` はアシスタント（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`）を指定します。
 
 ### ソースから CLI を使用
 
@@ -503,6 +503,8 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights update --help
 ./target/release/token-usage-insights export --help
 ./target/release/token-usage-insights import --help
+./target/release/token-usage-insights sources --help
+./target/release/token-usage-insights reset --help
 
 # 新バージョンの確認（注意: 開発およびソースディレクトリでは安全保護のため --check のみ対応しています。直接更新は拒否されるため、インストール後に token-usage-insights update を使用してください）
 ./target/release/token-usage-insights update --check
@@ -517,6 +519,53 @@ cargo build --release --bin token-usage-insights
 - `records`（各レコードに `import_source_id` が含まれます）
 
 `import_source_id` は `assistant_type` と組み合わせて一意キーになります。同じレコードを再インポートすると重複として検出され自動的にスキップされるため、データベースに二重登録されません。
+
+### ソース診断とキャッシュのリセット（`sources` / `reset`）
+
+`sources` は読み取り専用の診断コマンドです。各 Agent が実際に読んでいるソースルート、行数とセッション数、ディレクトリがまだ存在するか、現在の設定に含まれているかを一覧表示します。
+
+```bash
+./target/release/token-usage-insights sources
+./target/release/token-usage-insights sources --agent claude --verbose
+```
+
+```text
+Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
+claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
+claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
+
+設定されたルート外の行（使用量には引き続き計上されます）:
+  claude       2 ディレクトリ / 3 行（--verbose で一覧表示）
+```
+
+- `Configured no` は、そのパスが `config.yaml` にもプラットフォーム既定値にも含まれていないことを意味します。行は残りますが更新されません。
+- `Registered yes` は、そのディレクトリが `usage_source_directories` から来ていることを意味します（Antigravity と Copilot App がソースディレクトリを登録します）。
+- 新しいパスにまだデータがなくても `Rows 0` として表示されるため、新しいパスが読まれているかをすぐ確認できます。
+
+`reset` はローカルキャッシュをリセットします。モードによって削除範囲が変わり、実行後は既定でソースを再スキャンし検索インデックスを再構築します。
+
+| モード | 削除範囲 | `--yes` が必要 |
+| --- | --- | --- |
+| `--mode cache`（既定） | トランスクリプトのカーソルのみ。**行は削除しません** | 不要 |
+| `--mode rows` | ローカルで収集した行。インポートしたデータとバッチは保持 | 必要 |
+| `--mode all` | ローカル行に加えてインポート行とインポートバッチも削除 | 必要 |
+
+```bash
+# ソースパス変更後：トランスクリプトを読み直し旧セッション詳細を修復（データ削除なし）
+./target/release/token-usage-insights reset --agent claude --mode cache
+
+# まず試行して削除件数を確認
+./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
+
+# 特定の旧ソースディレクトリの残骸だけを削除
+./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
+```
+
+- `cache` は hook カーソル（`usage-YYYY-MM-DD.jsonl`）を保持します。行を残したままカーソルだけを消すと、分割済みの日次集計が再び書き戻されて二重計上になるため、hook カーソルは `rows` / `all` でのみ削除します。
+- どのモードでも `migration:%` の一度きりの移行ゲートは保持され、データ修復マイグレーションを誤って再実行しません。
+- `--source-dir` は `--mode rows` とのみ併用できます。登録済みのソースがないディレクトリでは `--agent` も指定してください。
+- ダッシュボードのサービスが動作中の場合はリセットを拒否します。先に停止するか `--force` を指定してください（ダッシュボードは一時的に不完全なデータを表示します）。
+- `rows` / `all` の実行前に `token_usage_insights.db`（`-wal`、`-shm` を含む）をバックアップしてください。
 
 * * *
 
@@ -986,6 +1035,20 @@ Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
 ```
+
+### データソースのフォルダパスを変更した場合
+
+パス変更後に使用量が二重計上されるかは、その Agent の行の身元にディレクトリが含まれるかで決まります。
+
+| Agent | パス変更後 | 対処 |
+| --- | --- | --- |
+| Claude Code、Codex、Cursor、Copilot Chat（VS Code） | **二重計上しません**。行の身元はセッション名または rollout ファイル名のみで、新しいパスは同じ行を上書きします。 | 主ソースのパス変更後に旧セッション詳細が開けない場合は `reset --agent <name> --mode cache` で修復します。 |
+| Antigravity（CLI / App）、Copilot App、Copilot の呼び出し単位の行 | **二重計上します**。これらの行は `source_dir_key` にディレクトリを含むため、旧パスの行は新パスの同期では削除されません。 | `sources` で確認し、`reset --agent <name> --mode rows --source-dir <旧パス> --yes` で削除します。 |
+| Grok、Pi、OMP、Muse、MiniMax Code | 二重計上はしませんが、同期が一意キー競合を報告し続けて再試行します。 | `reset --agent <name> --mode rows --yes` で再構築します。 |
+
+`sources` は、どの設定済みルートにも属さない行を「設定されたルート外の行」として表示します。パス変更後に整理すべき残骸はここに現れます。
+
+手動の代替手段：サービスを停止して `~/.token-usage-insights/token_usage_insights.db`（`-wal`、`-shm` を含む）を削除します。ただし**インポートしたデータ**とインポートバッチも失われ、ソース側に控えはないため、事前に `export-all` を実行してください。
 
 ### Status Line スクリプトを実行できない （Copilot CLI または任意の従来の Antigravity 収集スクリプト）
 

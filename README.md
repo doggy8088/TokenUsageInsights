@@ -478,7 +478,7 @@ GET /api/:assistant/sync
 
 看板與 CLI 自 v0.9.0 起整合為同一個 `token-usage-insights` 執行檔。不帶參數會啟動看板；使用 `export`、`export-all`、`import` 子命令可直接操作使用量資料。主命令與各子命令均支援 `--help`、`-h`；較舊的安裝版本需更新或從原始碼建置。
 
-`--agent` 會指定助理（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse`）。
+`--agent` 會指定助理（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`）。
 
 ### 從原始碼使用 CLI
 
@@ -538,6 +538,8 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights export --help
 ./target/release/token-usage-insights export-all --help
 ./target/release/token-usage-insights import --help
+./target/release/token-usage-insights sources --help
+./target/release/token-usage-insights reset --help
 
 # 檢查是否有新版本（注意：開發與原始碼目錄受安全防護限制僅支援 --check；直接執行更新會回報安全保護拒絕並退出，正式原地更新請於安裝後使用 token-usage-insights update）
 ./target/release/token-usage-insights update --check
@@ -552,6 +554,53 @@ cargo build --release --bin token-usage-insights
 - `records`（每筆會有 `import_source_id`）
 
 `import_source_id` 會與 `assistant_type` 一起做唯一鍵，重複匯入同一筆會被判為重複並自動跳過，不會重複寫入資料庫。
+
+### 來源診斷與快取重置（`sources` / `reset`）
+
+`sources` 是唯讀診斷指令，列出每個 Agent 實際讀到的來源根目錄、筆數、session 數，以及該目錄是否還存在、是否仍在目前的設定中：
+
+```bash
+./target/release/token-usage-insights sources
+./target/release/token-usage-insights sources --agent claude --verbose
+```
+
+```text
+Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
+claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
+claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
+
+未設定路徑（逐字稿不在任何已設定根目錄下，仍會計入用量）：
+  claude       2 個目錄 / 3 筆列（加上 --verbose 列出）
+```
+
+- `Configured` 為 `no` 代表該路徑已不在 `config.yaml` 或平台預設位置中，列仍存在但不會再更新。
+- `Registered` 為 `yes` 代表該目錄來自 `usage_source_directories`（Antigravity 與 Copilot App 會登錄來源目錄）。
+- 剛換到的新路徑即使還沒有任何資料，也會以 `Rows 0` 列出，用來確認新路徑已被讀到。
+
+`reset` 重置本機快取，依模式決定刪除範圍，重置後預設重新掃描來源並重建搜尋索引：
+
+| 模式 | 刪除範圍 | 需要 `--yes` |
+| --- | --- | --- |
+| `--mode cache`（預設） | 只清逐字稿同步游標，**不刪任何列** | 否 |
+| `--mode rows` | 刪除本機收集的列，保留匯入資料與匯入批次 | 是 |
+| `--mode all` | 連匯入的列與匯入批次一起刪除 | 是 |
+
+```bash
+# 更換資料來源路徑後，重新讀取逐字稿並修復舊會話明細（不刪資料）
+./target/release/token-usage-insights reset --agent claude --mode cache
+
+# 先試跑，確認會刪幾筆
+./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
+
+# 精準清除某個舊來源目錄的殘留列
+./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
+```
+
+- `cache` 模式會保留 hook 游標（`usage-YYYY-MM-DD.jsonl`）。若只清游標卻保留列，重讀舊 hook 檔會把已拆分成逐筆的每日聚合再寫回來，變成重複計算，因此 hook 游標只在 `rows` / `all` 模式一起清。
+- 任何模式都會保留 `migration:%` 一次性遷移閘門，不會誤觸資料修復遷移。
+- `--source-dir` 只能搭配 `--mode rows`；若該目錄沒有對應的已登錄來源，必須同時指定 `--agent`。
+- 看板服務仍在執行時預設拒絕重置，需先停止服務或加上 `--force`（看板會短暫顯示不完整資料）。
+- 執行 `rows` / `all` 前建議先備份 `token_usage_insights.db`（含 `-wal`、`-shm`）。
 
 ### 以 Docker 容器分開檢視不同人的資料
 
@@ -1061,6 +1110,20 @@ Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
 Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
 ```
+
+### 更換資料來源資料夾路徑
+
+換路徑後會不會把過去的用量重複計算，取決於該 Agent 的列身分是否包含資料夾路徑：
+
+| Agent | 換路徑後 | 建議處置 |
+| --- | --- | --- |
+| Claude Code、Codex、Cursor、Copilot Chat（VS Code） | **不會**重複計算。列身分只用 session 或 rollout 檔名，換路徑是覆蓋同一批列。 | 主來源換路徑後舊會話明細可能打不開，用 `reset --agent <name> --mode cache` 重新讀取。 |
+| Antigravity（CLI / App）、Copilot App、Copilot 的逐筆列 | **會**重複計算。這些列的 `source_dir_key` 含資料夾路徑，舊路徑的列不會被新路徑的同步清掉。 | 先以 `sources` 確認舊路徑，再用 `reset --agent <name> --mode rows --source-dir <舊路徑> --yes` 精準清除。 |
+| Grok、Pi、OMP、Muse、MiniMax Code | 不會重複計算，但同步會回報唯一鍵衝突並持續重試。 | 用 `reset --agent <name> --mode rows --yes` 重建。 |
+
+`sources` 會把不再位於任何已設定根目錄下的列列在「未設定路徑」，那正是換路徑後最需要處理的殘留資料。
+
+手動備選：停止服務後直接刪除 `~/.token-usage-insights/token_usage_insights.db`（含 `-wal`、`-shm`）。這會連同**匯入資料**與匯入批次一起消失，而來源端沒有備份，執行前請先用 `export-all` 匯出。
 
 ### Status Line 腳本無法執行（Copilot CLI 或選用舊版 Antigravity 收集器）
 
