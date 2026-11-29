@@ -28960,4 +28960,140 @@ mod tests {
         fs::remove_dir_all(&root_a).ok();
         fs::remove_dir_all(&root_b).ok();
     }
+
+    /// 把同一份逐字稿放進兩個不同的來源根目錄，回傳兩個真實絕對路徑。
+    fn duplicate_root_pair(tag: &str) -> (PathBuf, PathBuf) {
+        let root_a = temp_jsonl_path(&format!("{tag}-root-a")).with_extension("");
+        let root_b = temp_jsonl_path(&format!("{tag}-root-b")).with_extension("");
+        (root_a, root_b)
+    }
+
+    fn write_antigravity_transcript(root: &Path, session: &str, record: &str) -> PathBuf {
+        let path = root
+            .join("brain")
+            .join(session)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, record).unwrap();
+        path
+    }
+
+    /// Antigravity 的刪除以 `(source_kind, source_dir_key, session_id)` 為條件，因此
+    /// 換根目錄後舊列不會被新來源清掉，同一份用量會被計兩次。README 的「更換資料
+    /// 來源資料夾路徑」章節與 CHANGELOG 的敘述都建立在這個行為上，若哪天改成跨來源
+    /// 覆蓋，這支測試會失敗，文件就必須同步改寫。
+    #[test]
+    fn antigravity_sync_from_a_new_root_duplicates_rows() {
+        let record = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-10T01:00:00Z\",\"input_tokens\":12,\"cache_read_tokens\":80,\"output_tokens\":3}\n";
+        let (root_a, root_b) = duplicate_root_pair("antigravity-moved");
+        write_antigravity_transcript(&root_a, "shared-session", record);
+        write_antigravity_transcript(&root_b, "shared-session", record);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_antigravity_usage_logs_with_cancel(&mut conn, &root_a, &|| false).unwrap();
+        let rows_a = count_agent_rows(&conn, "antigravity");
+        let total_a = sum_agent_delta_total(&conn, "antigravity");
+        assert_eq!(rows_a, 1);
+        assert_eq!(total_a, 95);
+
+        sync_antigravity_usage_logs_with_cancel(&mut conn, &root_b, &|| false).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "antigravity"),
+            rows_a * 2,
+            "Antigravity 換路徑會保留舊列並再寫一份，文件敘述即以此為準"
+        );
+        assert_eq!(
+            sum_agent_delta_total(&conn, "antigravity"),
+            total_a * 2,
+            "Antigravity 換路徑會把同一份用量重複計算"
+        );
+
+        // 舊列的來源登錄仍在，可用 reset --source-dir 精準收拾。
+        let registered: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_source_directories WHERE assistant_type='antigravity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 2);
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
+
+    /// Copilot App 的逐筆列同樣以 `source_dir_key` 界定擁有權，換根目錄會留下舊列。
+    #[test]
+    fn copilot_app_sync_from_a_new_root_duplicates_rows() {
+        let (root_a, root_b) = duplicate_root_pair("copilot-app-moved");
+        let sid = "moved-app-session";
+        for root in [&root_a, &root_b] {
+            fs::create_dir_all(root).unwrap();
+            create_copilot_app_registry(root, &[sid]);
+            write_cli_usage_fixture(root, sid, &[cli_usage_fixture(1, "2026-07-23T12:00:00Z")]);
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_copilot_app_usage_logs_from(&mut conn, &root_a).unwrap();
+        let rows_a = count_agent_rows(&conn, "copilot");
+        let total_a = sum_agent_delta_total(&conn, "copilot");
+        assert_eq!(rows_a, 1);
+        assert_eq!(total_a, 110);
+
+        sync_copilot_app_usage_logs_from(&mut conn, &root_b).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "copilot"),
+            rows_a * 2,
+            "Copilot App 換路徑會保留舊列並再寫一份，文件敘述即以此為準"
+        );
+        assert_eq!(
+            sum_agent_delta_total(&conn, "copilot"),
+            total_a * 2,
+            "Copilot App 換路徑會把同一份用量重複計算"
+        );
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
+
+    /// Copilot CLI 的逐筆列（`session-state/<sid>/events.jsonl`）也以 `source_dir_key`
+    /// 判斷擁有權，換根目錄後舊列不會被清掉，同一批呼叫會被再寫一份。
+    #[test]
+    fn copilot_cli_turn_rows_from_a_new_root_duplicate_rows() {
+        let (root_a, root_b) = duplicate_root_pair("copilot-cli-moved");
+        let sid = "moved-cli-session";
+        for root in [&root_a, &root_b] {
+            write_cli_usage_fixture(root, sid, &[cli_usage_fixture(1, "2026-07-23T12:00:00Z")]);
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        sync_copilot_cli_agent_usage_logs_from(&mut conn, &root_a).unwrap();
+        let rows_a = count_agent_rows(&conn, "copilot");
+        let total_a = sum_agent_delta_total(&conn, "copilot");
+        assert_eq!(rows_a, 1);
+        assert_eq!(total_a, 110);
+
+        sync_copilot_cli_agent_usage_logs_from(&mut conn, &root_b).unwrap();
+        assert_eq!(
+            count_agent_rows(&conn, "copilot"),
+            rows_a * 2,
+            "Copilot CLI 逐筆列換路徑會保留舊列並再寫一份，文件敘述即以此為準"
+        );
+        assert_eq!(
+            sum_agent_delta_total(&conn, "copilot"),
+            total_a * 2,
+            "Copilot CLI 逐筆列換路徑會把同一份用量重複計算"
+        );
+
+        fs::remove_dir_all(&root_a).ok();
+        fs::remove_dir_all(&root_b).ok();
+    }
 }
