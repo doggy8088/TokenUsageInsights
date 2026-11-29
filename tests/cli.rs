@@ -28,6 +28,10 @@ fn help_and_invalid_commands_exit_without_initializing_the_server() {
             let result = process.arg(flag).output().unwrap();
             assert!(result.status.success(), "{:?}", result);
             let help = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                help.starts_with(&format!("Token 戰情室 v{}", env!("CARGO_PKG_VERSION"))),
+                "help must show the current version on its first line: {help}"
+            );
             assert!(help.contains("token-usage-insights"));
             assert!(!help.contains("token-usage-insights-cli"));
             assert!(!missing_dir.exists());

@@ -6,9 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const EXPORT_VERSION: u8 = 1;
-const HELP_TEXT: &str = r#"Token 戰情室：看板、使用量匯入 / 匯出與自我更新
-
-用法:
+const HELP_TEXT: &str = r#"用法:
   token-usage-insights [子命令] [參數]
   不帶參數時啟動看板；HOST 預設 0.0.0.0，PORT 預設 3003。
   INSIGHTS_DIR 可指定資料庫目錄。
@@ -339,6 +337,7 @@ fn resolve_export_all_target(out: Option<String>) -> Result<ExportAllTarget, Str
 
 async fn run_export_all(args: &[String]) -> i32 {
     if has_help(args) {
+        print_version_banner();
         println!("export-all usage:\n  token-usage-insights export-all [--out <path|SAS URL>]\n\n匯出資料庫已收錄的所有 Agent、所有日期與完整使用量欄位。\n--out <path>     輸出 JSON 檔案；省略時輸出到 stdout。\n--out <SAS URL>  上傳到 Azure Blob Storage，例如：\n                 'https://<account>.blob.core.windows.net/<container>?<SAS>'\n                 容器 SAS 不需指定檔名，預設為 yyyy-MM-dd_HH-mm-ss_<電腦名稱>.json（本機時間）；\n                 Blob SAS（sr=b）則寫入該 SAS 指定的 Blob。SAS 需具備 create/write 權限，且必須使用 HTTPS。\n上傳成功後會印出可在另一台電腦執行的 import --url 命令（網址含 SAS，請妥善保管）。\n不接受 --agent 或 --date 篩選；不會掃描尚未同步的來源日誌。");
         return 0;
     }
@@ -678,6 +677,7 @@ async fn run_import(args: &[String]) -> i32 {
 }
 
 fn print_update_help() {
+    print_version_banner();
     println!(
         r#"update usage:
   token-usage-insights update [參數]
@@ -895,11 +895,21 @@ fn is_valid_period(period: &str) -> bool {
     }
 }
 
+/// 所有說明訊息的首行都帶版本號，回報問題時可直接確認版本。
+fn print_version_banner() {
+    println!("Token 戰情室 v{}", env!("CARGO_PKG_VERSION"));
+}
+
 fn print_help() {
+    println!(
+        "Token 戰情室 v{}：看板、使用量匯入 / 匯出與自我更新\n",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("{HELP_TEXT}");
 }
 
 fn print_export_help() {
+    print_version_banner();
     println!(
         r#"export usage:
   token-usage-insights export --agent <name> --date YYYY[-MM[-DD]] --out <path>
@@ -914,6 +924,7 @@ fn print_export_help() {
 }
 
 fn print_import_help() {
+    print_version_banner();
     println!(
         r#"import usage:
   token-usage-insights import --file <path> [--agent <name>]
