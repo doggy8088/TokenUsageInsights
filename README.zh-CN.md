@@ -550,6 +550,8 @@ cargo build --release --bin token-usage-insights
 | `MCODE_STATE_DB` | `~/.minimax/v2/sqlite/runtime-state.sqlite` | MiniMax Code 运行期数据库（只读），提供工作目录与 Session 名称 |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:<PORT>,http://127.0.0.1:<PORT>` | 允许的 CORS 来源，以逗号分隔 |
 
+<a id="config-file"></a>
+
 ### 配置文件 (config.yaml)
 
 除环境变量与命令行标志（如 `--no-auto-update`）外，亦可在数据目录中的 `config.yaml`（预设为 `~/.token-usage-insights/config.yaml`，Windows 为 `%LOCALAPPDATA%\TokenUsageInsights\config.yaml`；若设定 `INSIGHTS_DIR` 环境变量则优先读取该目录下的 `config.yaml`，且支援预设路径作为备援）中设置更新行为：

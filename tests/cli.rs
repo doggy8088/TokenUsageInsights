@@ -31,6 +31,18 @@ fn help_and_invalid_commands_exit_without_initializing_the_server() {
             assert!(help.contains("token-usage-insights"));
             assert!(!help.contains("token-usage-insights-cli"));
             assert!(!missing_dir.exists());
+            if command.is_none() {
+                // 主說明必須持續涵蓋 config.yaml 的設定，說明文件改版時不會默默消失。
+                for expected in [
+                    "設定檔 (config.yaml)",
+                    "additional_sources:",
+                    "pricing:",
+                    "config.yml 的檔案不會被讀取",
+                    "#config-file",
+                ] {
+                    assert!(help.contains(expected), "help is missing {expected}");
+                }
+            }
         }
     }
     for args in [

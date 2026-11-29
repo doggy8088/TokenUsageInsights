@@ -550,6 +550,8 @@ cargo build --release --bin token-usage-insights
 | `MCODE_STATE_DB` | `~/.minimax/v2/sqlite/runtime-state.sqlite` | MiniMax Code 実行期データベース（読み取り専用）。作業ディレクトリと Session 名を提供します |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:<PORT>,http://127.0.0.1:<PORT>` | カンマ区切りの許可 CORS オリジン |
 
+<a id="config-file"></a>
+
 ### 設定ファイル (config.yaml)
 
 環境変数やコマンドラインフラグ（`--no-auto-update` など）に加えて、データディレクトリ内の `config.yaml`（デフォルトは `~/.token-usage-insights/config.yaml`、Windows では `%LOCALAPPDATA%\TokenUsageInsights\config.yaml`；`INSIGHTS_DIR` 環境変数が設定されている場合はそのディレクトリ内の `config.yaml` が優先され、デフォルトパスもフォールバックとしてサポートされます）でも更新動作を設定できます：

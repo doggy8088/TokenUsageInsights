@@ -56,6 +56,55 @@ const HELP_TEXT: &str = r#"Token 戰情室：看板、使用量匯入 / 匯出�
   token-usage-insights import --file all-usage.json
   token-usage-insights import --url 'https://<account>.blob.core.windows.net/<container>/<檔名>.json?<SAS>'
 
+設定檔 (config.yaml):
+  位置: <INSIGHTS_DIR>/config.yaml（預設 ~/.token-usage-insights/config.yaml；
+        Windows 為 %LOCALAPPDATA%\TokenUsageInsights\config.yaml），
+        其次為平台預設資料目錄，最後為目前工作目錄。
+        只讀取第一份存在的檔案；檔名必須是 config.yaml
+        （名為 config.yml 的檔案不會被讀取）。
+
+  可用設定:
+    auto_update: true             啟動看板時自動檢查更新
+    update_check_interval: 1      自動檢查更新的間隔（天）
+    additional_sources:           追加掃描的資料根目錄，可跨電腦集中分析
+      <agent>: [<路徑>, ...]      可用 agent: antigravity / antigravity_app /
+                                  copilot / copilot_app / codex / claude / cursor /
+                                  grok / pi / omp / muse / mcode / vscode
+    pricing:                      pricing.csv 未收錄模型的價格
+      models:
+        # 別名：等同該模型的完整價格規則（含長上下文分段與快取寫入）
+        <模型名>: '<既有模型>'
+        # 直接指定單價（每 1M tokens 的美金金額）
+        <模型名>:
+          input: 0.20            必填
+          cache_input: 0.02      選填，預設 0
+          output: 0.80           必填（0 表示免費，可用來消除警告）
+
+  範例:
+    # ~/.token-usage-insights/config.yaml
+    auto_update: true
+    update_check_interval: 1
+    additional_sources:
+      codex: ['~/work-codex', '~/Cloud Drive/laptop/.codex']
+    pricing:
+      models:
+        duotify-dev: 'GPT-5.5'
+        qwen3-coder-local:
+          input: 0.20
+          cache_input: 0.02
+          output: 0.80
+
+  說明:
+    - 更新設定的優先順序: 命令列旗標 > 環境變數
+      （TOKEN_USAGE_INSIGHTS_AUTO_UPDATE、TOKEN_USAGE_INSIGHTS_UPDATE_INTERVAL_HOURS）
+      > config.yaml > 預設值
+    - additional_sources 與 pricing 只能透過 config.yaml 設定
+    - 設定檔每次查詢都會重新讀取，存檔後不需重新啟動
+    - 格式錯誤或單筆設定無效時只輸出警告並略過該筆，服務照常啟動
+    - 模型名稱比對忽略大小寫與符號；別名採子字串比對，較長的鍵優先
+    - 啟動日誌會列出實際載入的 additional_sources 與自訂模型價格
+    - 完整說明: https://github.com/doggy8088/TokenUsageInsights#config-file
+
 注意:
   - 若未指定 export 的 --out，會直接輸出到 stdout
   - export-all 的 --out 可為 Azure Blob 容器的 SAS URL（HTTPS）；未指定檔名時，
