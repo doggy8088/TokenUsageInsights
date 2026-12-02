@@ -1,7 +1,87 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { aggregateDailyTokenCandles } from '../static/chart-utils.js';
+import {
+  aggregateDailyTokenCandles,
+  formatChartCostLabel,
+  layoutSessionTrendCostLabels,
+} from '../static/chart-utils.js';
+
+test('formatChartCostLabel formats zero, sub-cent, and standard dollar amounts consistently', () => {
+  assert.equal(formatChartCostLabel(0), '$0');
+  assert.equal(formatChartCostLabel(-0.5), '$0');
+  assert.equal(formatChartCostLabel(null), '$0');
+  assert.equal(formatChartCostLabel(0.00004), '<$0.0001');
+  assert.equal(formatChartCostLabel(0.0042), '$0.0042');
+  assert.equal(formatChartCostLabel(1.9), '$1.90');
+  assert.equal(formatChartCostLabel(124.744), '$124.74');
+});
+
+test('layoutSessionTrendCostLabels places labels above bars without colliding with turn dots or neighbors', () => {
+  const chartArea = { left: 40, right: 640, top: 20, bottom: 300 };
+  const items = [
+    // Turn dot is inside the bar -> label sits right above the bar top
+    { x: 100, barTopY: 160, turnY: 220, label: '$1.90', labelWidth: 32 },
+    // Turn dot sits right in the bar-top label zone -> label lifts cleanly above the turn dot
+    { x: 200, barTopY: 120, turnY: 109, label: '$21.93', labelWidth: 38 },
+    // Turn dot is far above the bar -> label stays anchored cleanly above the bar top
+    { x: 300, barTopY: 240, turnY: 70, label: '$0.45', labelWidth: 32 },
+  ];
+
+  const placed = layoutSessionTrendCostLabels(items, chartArea, { slotWidth: 100 });
+  assert.equal(placed.length, 3);
+  assert.equal(placed.every(p => !p.rotated), true);
+
+  // Item 0 sits right above barTopY (160)
+  assert.ok(placed[0].top + placed[0].height <= 160);
+  assert.ok(placed[0].top >= chartArea.top);
+
+  // Item 1 clears the turn dot at turnY=109 (label bottom must be above 109 - dotClearance)
+  assert.ok(placed[1].top + placed[1].height <= 109 - 10);
+
+  // Item 2 sits near its barTopY=240 rather than floating up to turnY=70
+  assert.ok(placed[2].top + placed[2].height <= 240);
+  assert.ok(placed[2].top >= 210);
+});
+
+test('layoutSessionTrendCostLabels staggers overlapping neighbors, falls back inside tall bars, and separates rotated labels', () => {
+  const chartArea = { left: 40, right: 440, top: 20, bottom: 300 };
+  const crowdedItems = [
+    { x: 80, barTopY: 150, turnY: 200, label: '$124.74', labelWidth: 44 },
+    { x: 112, barTopY: 152, turnY: 200, label: '$88.10', labelWidth: 38 },
+    { x: 144, barTopY: 150, turnY: 200, label: '$12.34', labelWidth: 38 },
+  ];
+
+  const staggered = layoutSessionTrendCostLabels(crowdedItems, chartArea, { slotWidth: 32 });
+  assert.equal(staggered.length, 3);
+  assert.equal(staggered.every(p => !p.rotated), true);
+  // Neighbor 0 and Neighbor 1 overlap horizontally at x=80..112, so Neighbor 1 must stagger upward
+  assert.ok(staggered[1].top + staggered[1].height <= staggered[0].top);
+
+  // When a tall bar hits near chartArea.top, label falls back inside the upper lip of the bar instead of clipping
+  const ceilingPlaced = layoutSessionTrendCostLabels(
+    [{ x: 120, barTopY: 24, turnY: 200, label: '$99.00', labelWidth: 38 }],
+    chartArea,
+    { slotWidth: 80 }
+  );
+  assert.equal(ceilingPlaced.length, 1);
+  assert.ok(ceilingPlaced[0].top >= 24);
+  assert.ok(ceilingPlaced[0].top + ceilingPlaced[0].height <= 50);
+
+  // Ultra-narrow mobile viewport (< 26px per bar) rotates labels and still separates overlapping columns
+  const narrowRotated = layoutSessionTrendCostLabels(
+    [
+      { x: 50, barTopY: 150, turnY: 220, label: '$12.34', labelWidth: 36 },
+      { x: 60, barTopY: 150, turnY: 220, label: '$56.78', labelWidth: 36 },
+    ],
+    chartArea,
+    { slotWidth: 10 }
+  );
+  assert.equal(narrowRotated.length, 2);
+  assert.equal(narrowRotated.every(p => p.rotated), true);
+  assert.ok(narrowRotated.every(p => p.top >= chartArea.top && p.top + p.height <= chartArea.bottom));
+  assert.ok(narrowRotated[1].top + narrowRotated[1].height <= narrowRotated[0].top);
+});
 
 test('daily candle costs remain isolated for equal session IDs from different sources', () => {
   const sharedIdentity = {

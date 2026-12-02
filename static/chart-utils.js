@@ -334,3 +334,106 @@ export function aggregateDailyTokenCandles(
 
   return buckets;
 }
+
+export function formatChartCostLabel(cost) {
+  const value = Math.max(0, Number(cost) || 0);
+  if (value === 0) return '$0';
+  if (value < 0.0001) return '<$0.0001';
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
+function boxesOverlap(boxA, boxB, gapX = 0, gapY = 0) {
+  return boxA.left - gapX < boxB.left + boxB.width
+    && boxA.left + boxA.width + gapX > boxB.left
+    && boxA.top - gapY < boxB.top + boxB.height
+    && boxA.top + boxA.height + gapY > boxB.top;
+}
+
+function boxOverlapsTurnDot(top, height, turnY, dotClearance) {
+  return Number.isFinite(turnY)
+    && top < turnY + dotClearance
+    && top + height > turnY - dotClearance;
+}
+
+function liftAboveTurnDot(top, height, turnY, dotClearance) {
+  if (!boxOverlapsTurnDot(top, height, turnY, dotClearance)) return top;
+  return Math.min(top, turnY - dotClearance - 2 - height);
+}
+
+export function layoutSessionTrendCostLabels(items, chartArea, options = {}) {
+  if (!Array.isArray(items) || items.length === 0 || !chartArea) return [];
+
+  const areaLeft = Number(chartArea.left) || 0;
+  const areaRight = Number(chartArea.right) || 0;
+  const areaTop = Number(chartArea.top) || 0;
+  const areaBottom = Number(chartArea.bottom) || 0;
+  const areaWidth = Math.max(1, areaRight - areaLeft);
+  const slotWidth = Number.isFinite(options.slotWidth)
+    ? options.slotWidth
+    : areaWidth / items.length;
+  const rotateThreshold = options.rotateThreshold ?? 26;
+  const rotated = slotWidth < rotateThreshold;
+  const paddingX = options.paddingX ?? 2;
+  const labelHeight = options.labelHeight ?? 12;
+  const gapX = options.gapX ?? 3;
+  const gapY = options.gapY ?? 3;
+  const dotClearance = options.dotClearance ?? 10;
+  const minTop = areaTop + 2;
+  const placed = [];
+
+  items.forEach((item, index) => {
+    if (!item || !Number.isFinite(item.x) || !Number.isFinite(item.barTopY)) return;
+
+    const label = String(item.label ?? '');
+    const textWidth = Number.isFinite(item.labelWidth)
+      ? item.labelWidth
+      : label.length * (rotated ? 5.5 : 6);
+    const labelLength = Math.max(14, Math.ceil(textWidth + paddingX * 2));
+    const width = rotated ? labelHeight : labelLength;
+    const height = rotated ? labelLength : labelHeight;
+    const minLeft = areaLeft + 2;
+    const maxLeft = Math.max(minLeft, areaRight - width - 2);
+    const left = Math.min(maxLeft, Math.max(minLeft, item.x - width / 2));
+
+    let top = liftAboveTurnDot(item.barTopY - 5 - height, height, item.turnY, dotClearance);
+    for (let step = 0; step < 8; step += 1) {
+      const candidate = { left, top, width, height };
+      const blocker = placed.find(prev => boxesOverlap(candidate, prev, gapX, gapY));
+      if (!blocker) break;
+      top = liftAboveTurnDot(
+        Math.min(top, blocker.top - height - gapY),
+        height,
+        item.turnY,
+        dotClearance
+      );
+    }
+
+    const maxTop = Math.max(minTop, areaBottom - height - 2);
+    if (top < minTop) {
+      const insideTop = item.barTopY + 6;
+      const insideCandidate = { left, top: insideTop, width, height };
+      const insideClear = insideTop + height <= maxTop
+        && !boxOverlapsTurnDot(insideTop, height, item.turnY, dotClearance)
+        && !placed.some(prev => boxesOverlap(insideCandidate, prev, gapX, gapY));
+      if (insideClear) {
+        top = insideTop;
+      }
+    }
+
+    const clampedTop = Math.min(maxTop, Math.max(minTop, top));
+    placed.push({
+      index,
+      label,
+      left,
+      top: clampedTop,
+      centerX: left + width / 2,
+      centerY: clampedTop + height / 2,
+      width,
+      height,
+      rotated,
+    });
+  });
+
+  return placed;
+}

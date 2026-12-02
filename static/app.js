@@ -5,8 +5,10 @@ import {
   calculateCandleViewportYRange,
   calculateMovingAverageTrend,
   calculateMovingAverageViewportTrend,
+  formatChartCostLabel,
   getChartDataPointX,
-} from './chart-utils.js?v=16';
+  layoutSessionTrendCostLabels,
+} from './chart-utils.js?v=17';
 import {
   buildSessionParentIndex,
   compareSessionRows,
@@ -56,6 +58,7 @@ const DAILY_CHART_INTERVAL_STORAGE_KEY = 'daily_chart_interval_minutes';
 const DAILY_CHART_INTERVALS = [5, 15, 30, 60, 120, 240];
 const DAILY_CHART_MA_WINDOW = 5;
 const DAILY_CHART_MAX_VISIBLE_CANDLES = 24;
+const TREND_COST_ROTATE_SLOT_WIDTH = 26;
 const utf8TextEncoder = new TextEncoder();
 
 const initialUrlParams = new URLSearchParams(window.location.search);
@@ -3535,7 +3538,7 @@ function updateDailyChartControls() {
   });
 }
 
-function getCandlestickThemeColors() {
+function getDailyChartThemeColors() {
   const isLight = document.documentElement.getAttribute('data-theme') === 'light';
   return {
     up: isLight ? '#07845f' : chartPalette.candleUp,
@@ -3546,6 +3549,29 @@ function getCandlestickThemeColors() {
     tagBackground: isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(13, 17, 24, 0.94)',
     cost: isLight ? '#a75808' : chartPalette.trendStroke,
   };
+}
+
+function drawChartText(ctx, text, x, y, options = {}) {
+  const { rotated = false, haloColor = null } = options;
+  const paint = (px, py) => {
+    if (haloColor) {
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 3.5;
+      ctx.lineJoin = 'round';
+      ctx.strokeText(text, px, py);
+    }
+    ctx.fillText(text, px, py);
+  };
+
+  if (!rotated) {
+    paint(x, y);
+    return;
+  }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(-Math.PI / 2);
+  paint(0, 0);
+  ctx.restore();
 }
 
 function getCandlestickBodyWidth(chart) {
@@ -3567,7 +3593,7 @@ const dailyTokenCandlestickPlugin = {
   beforeDatasetsDraw(chart) {
     if (chart.$dailyChartMode !== 'kline' || !Array.isArray(chart.$dailyCandles)) return;
     const { ctx, chartArea, scales } = chart;
-    const colors = getCandlestickThemeColors();
+    const colors = getDailyChartThemeColors();
     ctx.save();
     ctx.beginPath();
     ctx.rect(chartArea.left, chartArea.top, chartArea.width, chartArea.height);
@@ -3599,7 +3625,7 @@ const dailyTokenCandlestickPlugin = {
   afterDatasetsDraw(chart) {
     if (chart.$dailyChartMode !== 'kline' || !Array.isArray(chart.$dailyCandles)) return;
     const { ctx, chartArea, scales } = chart;
-    const colors = getCandlestickThemeColors();
+    const colors = getDailyChartThemeColors();
     const width = getCandlestickBodyWidth(chart);
     const slotWidth = chartArea.width / Math.max(
       1,
@@ -3631,36 +3657,94 @@ const dailyTokenCandlestickPlugin = {
       ctx.lineWidth = 1.5;
       ctx.strokeRect(x - width / 2, bodyTop, width, height);
 
-      const costLabel = formatCandlestickCost(candle.cost);
+      const costLabel = formatChartCostLabel(candle.cost);
       const labelY = Math.max(chartArea.top + 8, top - 7 - candle.labelRow * 9);
+      const rotated = slotWidth < 12;
       ctx.fillStyle = colors.cost;
       ctx.font = `600 ${slotWidth < 10 ? 8 : 9}px "IBM Plex Mono", monospace`;
-      if (slotWidth < 12) {
-        ctx.save();
-        ctx.translate(x, labelY);
-        ctx.rotate(-Math.PI / 2);
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(costLabel, 0, 0);
-        ctx.restore();
-      } else {
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(costLabel, x, labelY);
-      }
+      ctx.textAlign = rotated ? 'left' : 'center';
+      ctx.textBaseline = rotated ? 'middle' : 'bottom';
+      drawChartText(ctx, costLabel, x, labelY, { rotated });
     });
     drawMovingAverageSlopeTag(chart, colors);
     ctx.restore();
   },
 };
 
-function formatCandlestickCost(cost) {
-  const value = Math.max(0, Number(cost) || 0);
-  if (value === 0) return '$0';
-  if (value < 0.0001) return '<$0.0001';
-  if (value < 0.01) return `$${value.toFixed(4)}`;
-  return `$${value.toFixed(2)}`;
+function findDatasetIndexByRole(chart, role, fallbackIndex) {
+  const index = chart.data.datasets.findIndex(dataset => dataset.dailyRole === role);
+  return index >= 0 ? index : fallbackIndex;
 }
+
+const dailySessionTrendCostPlugin = {
+  id: 'dailySessionTrendCosts',
+  afterDatasetsDraw(chart) {
+    if (chart.$dailyChartMode !== 'trend' || !Array.isArray(chart.$trendSessions)) return;
+    const sessions = chart.$trendSessions;
+    if (sessions.length === 0) return;
+
+    const tokenDatasetIndex = findDatasetIndexByRole(chart, 'tokens', 0);
+    const cacheDatasetIndex = findDatasetIndexByRole(chart, 'cache', 1);
+    const turnDatasetIndex = findDatasetIndexByRole(chart, 'turns', 2);
+    const showTokens = chart.isDatasetVisible(tokenDatasetIndex);
+    const showCache = chart.isDatasetVisible(cacheDatasetIndex);
+    const showTurns = chart.isDatasetVisible(turnDatasetIndex);
+    if (!showTokens && !showCache) return;
+
+    const { ctx, chartArea } = chart;
+    const tokenMeta = chart.getDatasetMeta(tokenDatasetIndex);
+    const cacheMeta = chart.getDatasetMeta(cacheDatasetIndex);
+    const turnMeta = chart.getDatasetMeta(turnDatasetIndex);
+    const colors = getDailyChartThemeColors();
+    const slotWidth = chartArea.width / Math.max(1, sessions.length);
+    const fontSize = slotWidth < TREND_COST_ROTATE_SLOT_WIDTH ? 9 : 10;
+
+    ctx.save();
+    ctx.font = `600 ${fontSize}px "IBM Plex Mono", monospace`;
+    const items = sessions.map((session, index) => {
+      const tokenEl = showTokens ? tokenMeta?.data?.[index] : null;
+      const cacheEl = showCache ? cacheMeta?.data?.[index] : null;
+      const turnEl = showTurns ? turnMeta?.data?.[index] : null;
+      const x = Number.isFinite(tokenEl?.x)
+        ? tokenEl.x
+        : getChartDataPointX(chart, index);
+      const barCandidates = [tokenEl?.y, cacheEl?.y].filter(Number.isFinite);
+      if (barCandidates.length === 0) return null;
+      const barTopY = Math.min(...barCandidates);
+      const turnY = Number.isFinite(turnEl?.y) ? turnEl.y : null;
+      const label = formatChartCostLabel(session.cost_usd);
+      return {
+        x,
+        barTopY,
+        turnY,
+        label,
+        labelWidth: ctx.measureText(label).width,
+      };
+    });
+
+    const placements = layoutSessionTrendCostLabels(items, chartArea, {
+      slotWidth,
+      labelHeight: fontSize + 2,
+      paddingX: 2,
+      rotateThreshold: TREND_COST_ROTATE_SLOT_WIDTH,
+    });
+
+    ctx.beginPath();
+    ctx.rect(chartArea.left, chartArea.top, chartArea.width, chartArea.height);
+    ctx.clip();
+
+    ctx.fillStyle = colors.cost;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    placements.forEach(placement => {
+      drawChartText(ctx, placement.label, placement.centerX, placement.centerY, {
+        rotated: placement.rotated,
+        haloColor: colors.tagBackground,
+      });
+    });
+    ctx.restore();
+  },
+};
 
 function formatTokenRate(rate) {
   if (!Number.isFinite(rate)) return '—';
@@ -3917,7 +4001,7 @@ function renderTokenCandlestickChart(data) {
               return [
                 `${t('chart_interval_total')}: ${formatToken(candle.total)} (${formatNumber(candle.total)})`,
                 `${t('chart_accumulated_label')}: ${formatToken(candle.open)} → ${formatToken(candle.close)}`,
-                `${t('chart_interval_cost')}: ${formatCandlestickCost(candle.cost)}`,
+                `${t('chart_interval_cost')}: ${formatChartCostLabel(candle.cost)}`,
                 `${t('chart_usage_change')}: ${changeLabel}`,
               ];
             },
@@ -4014,9 +4098,14 @@ function renderSessionTrendChart(sessions) {
   const tokenData = displaySessions.map(s => s.total_tokens);
   const cacheData = displaySessions.map(s => s.total_cache_read_tokens || 0);
   const maxTurnData = displaySessions.map(s => s.max_turn_no);
+  const maxTokenValue = tokenData.reduce((max, value) => Math.max(max, Number(value) || 0), 0);
+  const maxTurnValue = maxTurnData.reduce((max, value) => Math.max(max, Number(value) || 0), 0);
+  const suggestedTokenMax = maxTokenValue > 0 ? maxTokenValue * 1.18 : undefined;
+  const suggestedTurnMax = maxTurnValue > 0 ? Math.ceil(maxTurnValue * 1.22) : undefined;
 
   // 若圖表已存在，則動態更新數據以達到平滑變動效果
   if (tokenChartInstance) {
+    tokenChartInstance.$trendSessions = displaySessions;
     tokenChartInstance.data.labels = labels;
     tokenChartInstance.data.datasets[0].label = t('chart_token_label');
     tokenChartInstance.data.datasets[1].label = t('chart_cache_label');
@@ -4024,11 +4113,17 @@ function renderSessionTrendChart(sessions) {
     tokenChartInstance.data.datasets[0].data = tokenData;
     tokenChartInstance.data.datasets[1].data = cacheData;
     tokenChartInstance.data.datasets[2].data = maxTurnData;
-    if (tokenChartInstance.options.scales && tokenChartInstance.options.scales.y && tokenChartInstance.options.scales.y.title) {
-      tokenChartInstance.options.scales.y.title.text = t('col_total');
+    if (tokenChartInstance.options.scales?.y) {
+      tokenChartInstance.options.scales.y.suggestedMax = suggestedTokenMax;
+      if (tokenChartInstance.options.scales.y.title) {
+        tokenChartInstance.options.scales.y.title.text = t('col_total');
+      }
     }
-    if (tokenChartInstance.options.scales && tokenChartInstance.options.scales.y1 && tokenChartInstance.options.scales.y1.title) {
-      tokenChartInstance.options.scales.y1.title.text = t('col_turns');
+    if (tokenChartInstance.options.scales?.y1) {
+      tokenChartInstance.options.scales.y1.suggestedMax = suggestedTurnMax;
+      if (tokenChartInstance.options.scales.y1.title) {
+        tokenChartInstance.options.scales.y1.title.text = t('col_turns');
+      }
     }
     tokenChartInstance.update();
     return;
@@ -4036,11 +4131,13 @@ function renderSessionTrendChart(sessions) {
 
   tokenChartInstance = new Chart(canvas, {
     type: 'bar',
+    plugins: [dailySessionTrendCostPlugin],
     data: {
       labels: labels,
       datasets: [
         {
           label: t('chart_token_label'),
+          dailyRole: 'tokens',
           data: tokenData,
           backgroundColor: chartPalette.tokenFill,
           borderColor: chartPalette.tokenStroke,
@@ -4052,6 +4149,7 @@ function renderSessionTrendChart(sessions) {
         },
         {
           label: t('chart_cache_label'),
+          dailyRole: 'cache',
           data: cacheData,
           backgroundColor: chartPalette.cacheFill,
           borderColor: chartPalette.cacheStroke,
@@ -4063,6 +4161,7 @@ function renderSessionTrendChart(sessions) {
         },
         {
           label: t('chart_turn_label'),
+          dailyRole: 'turns',
           data: maxTurnData,
           type: 'line',
           borderColor: chartPalette.trendStroke,
@@ -4078,6 +4177,9 @@ function renderSessionTrendChart(sessions) {
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      layout: {
+        padding: { top: 18, right: 8 },
+      },
       onClick: (event, elements) => {
         if (elements && elements.length > 0) {
           const index = elements[0].index;
@@ -4114,7 +4216,12 @@ function renderSessionTrendChart(sessions) {
                 return `${label}: ${formatToken(value)} (${formatNumber(value)})`;
               }
               return `${label}: ${formatNumber(value)}`;
-            }
+            },
+            afterBody: (contexts) => {
+              const session = contexts[0]?.chart.$trendSessions?.[contexts[0].dataIndex];
+              if (!session) return [];
+              return [`${t('estimated_cost_label')}: ${formatChartCostLabel(session.cost_usd)}`];
+            },
           }
         }
       },
@@ -4135,6 +4242,9 @@ function renderSessionTrendChart(sessions) {
           stacked: false,
           type: 'linear',
           position: 'left',
+          beginAtZero: true,
+          suggestedMax: suggestedTokenMax,
+          grace: '16%',
           grid: {
             color: 'rgba(255, 255, 255, 0.05)'
           },
@@ -4152,6 +4262,9 @@ function renderSessionTrendChart(sessions) {
           stacked: false,
           type: 'linear',
           position: 'right',
+          beginAtZero: true,
+          suggestedMax: suggestedTurnMax,
+          grace: '16%',
           grid: {
             drawOnChartArea: false, // 不畫右邊 y1 的格線避免混淆
           },
@@ -4168,6 +4281,7 @@ function renderSessionTrendChart(sessions) {
     }
   });
   tokenChartInstance.$dailyChartMode = 'trend';
+  tokenChartInstance.$trendSessions = displaySessions;
 
   // 根據當前主題更新圖表樣式
   const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
