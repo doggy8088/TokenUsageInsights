@@ -554,6 +554,8 @@ test('parseTieredTable 讀取短／長上下文欄位並略過舊格式列', () 
 
 test('parseContextThresholdK、formatPrice 與 openaiDisplayName', () => {
   assert.equal(parseContextThresholdK('- For requests with more than 272K input tokens, input and cache rates double'), 272);
+  assert.equal(parseContextThresholdK('- Above 272,000 input tokens, long-context rates apply to the entire request.'), 272);
+  assert.equal(parseContextThresholdK('- Above 272,001 input tokens, long-context rates apply to the entire request.'), null);
   assert.equal(parseContextThresholdK('no threshold here'), null);
   assert.equal(formatPrice(2), '2.00');
   assert.equal(formatPrice(0.1), '0.10');

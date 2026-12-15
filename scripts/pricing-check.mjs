@@ -459,10 +459,13 @@ export function parseTieredTable(md, heading) {
   return entries;
 }
 
-// 從官方模型頁讀取長上下文門檻，例如 "more than 272K input tokens" → 272。
+// 將官方文件中的「272K」或「272,000」換算為 CSV 使用的千 token 門檻。
 export function parseContextThresholdK(modelMd) {
-  const m = (modelMd || '').match(/more than\s+([\d,]+)\s*K\s+input tokens/i);
-  return m ? Number(m[1].replace(/,/g, '')) : null;
+  const match = (modelMd || '').match(/(?:more than|above)\s+(\d[\d,]*)\s*(K)?\s+input tokens/i);
+  if (!match) return null;
+  const amount = Number(match[1].replace(/,/g, ''));
+  const thresholdK = match[2] ? amount : amount / 1000;
+  return Number.isSafeInteger(thresholdK) && thresholdK > 0 ? thresholdK : null;
 }
 
 // CSV 慣例：至少兩位小數，需要更多位數時保留原值（0.075、0.0375）。
