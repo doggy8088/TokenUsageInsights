@@ -4098,9 +4098,7 @@ function renderSessionTrendChart(sessions) {
   const tokenData = displaySessions.map(s => s.total_tokens);
   const cacheData = displaySessions.map(s => s.total_cache_read_tokens || 0);
   const maxTurnData = displaySessions.map(s => s.max_turn_no);
-  const maxTokenValue = tokenData.reduce((max, value) => Math.max(max, Number(value) || 0), 0);
   const maxTurnValue = maxTurnData.reduce((max, value) => Math.max(max, Number(value) || 0), 0);
-  const suggestedTokenMax = maxTokenValue > 0 ? maxTokenValue * 1.18 : undefined;
   const suggestedTurnMax = maxTurnValue > 0 ? Math.ceil(maxTurnValue * 1.22) : undefined;
 
   // 若圖表已存在，則動態更新數據以達到平滑變動效果
@@ -4113,11 +4111,8 @@ function renderSessionTrendChart(sessions) {
     tokenChartInstance.data.datasets[0].data = tokenData;
     tokenChartInstance.data.datasets[1].data = cacheData;
     tokenChartInstance.data.datasets[2].data = maxTurnData;
-    if (tokenChartInstance.options.scales?.y) {
-      tokenChartInstance.options.scales.y.suggestedMax = suggestedTokenMax;
-      if (tokenChartInstance.options.scales.y.title) {
-        tokenChartInstance.options.scales.y.title.text = t('col_total');
-      }
+    if (tokenChartInstance.options.scales?.y?.title) {
+      tokenChartInstance.options.scales.y.title.text = t('col_total');
     }
     if (tokenChartInstance.options.scales?.y1) {
       tokenChartInstance.options.scales.y1.suggestedMax = suggestedTurnMax;
@@ -4243,8 +4238,7 @@ function renderSessionTrendChart(sessions) {
           type: 'linear',
           position: 'left',
           beginAtZero: true,
-          suggestedMax: suggestedTokenMax,
-          grace: '16%',
+          grace: '55%', // Reserve label space relative to the visible bars.
           grid: {
             color: 'rgba(255, 255, 255, 0.05)'
           },

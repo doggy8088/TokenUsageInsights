@@ -83,6 +83,35 @@ test('layoutSessionTrendCostLabels staggers overlapping neighbors, falls back in
   assert.ok(narrowRotated[1].top + narrowRotated[1].height <= narrowRotated[0].top);
 });
 
+test('crowded cost labels clear neighboring turn dots and never stack at the ceiling', () => {
+  const area = { left: 40, right: 190, top: 20, bottom: 200 };
+  const items = Array.from({ length: 3 }, (_, i) => ({
+    x: 50 + i * 10, barTopY: 65, turnY: i === 1 ? 50 : 82, label: '$12.34', labelWidth: 36,
+  }));
+  const placed = layoutSessionTrendCostLabels(items, area, { slotWidth: 10 });
+  assert.equal(placed.length, 3);
+  for (const box of placed) {
+    assert.ok(box.top >= area.top && box.top + box.height <= area.bottom);
+    for (const dot of items) {
+      assert.ok(box.left >= dot.x + 10 || box.left + box.width <= dot.x - 10
+        || box.top >= dot.turnY + 10 || box.top + box.height <= dot.turnY - 10);
+    }
+    for (const prev of placed.slice(0, box.index)) {
+      assert.ok(box.left >= prev.left + prev.width || box.top >= prev.top + prev.height
+        || box.top + box.height <= prev.top);
+    }
+  }
+});
+
+test('cost labels that cannot fit are omitted instead of clipped or overprinted', () => {
+  const area = { left: 0, right: 60, top: 0, bottom: 20 };
+  const item = { x: 27, barTopY: 19, label: '$1.23', labelWidth: 32 };
+  const placed = layoutSessionTrendCostLabels([item, { ...item, x: 33 }], area);
+  assert.equal(placed.length, 1);
+  assert.deepEqual(layoutSessionTrendCostLabels([item], { ...area, bottom: 10 }), []);
+  assert.deepEqual(layoutSessionTrendCostLabels([item], { ...area, right: 8 }), []);
+});
+
 test('daily candle costs remain isolated for equal session IDs from different sources', () => {
   const sharedIdentity = {
     assistant_type: 'copilot',

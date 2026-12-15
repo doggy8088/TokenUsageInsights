@@ -350,17 +350,6 @@ function boxesOverlap(boxA, boxB, gapX = 0, gapY = 0) {
     && boxA.top + boxA.height + gapY > boxB.top;
 }
 
-function boxOverlapsTurnDot(top, height, turnY, dotClearance) {
-  return Number.isFinite(turnY)
-    && top < turnY + dotClearance
-    && top + height > turnY - dotClearance;
-}
-
-function liftAboveTurnDot(top, height, turnY, dotClearance) {
-  if (!boxOverlapsTurnDot(top, height, turnY, dotClearance)) return top;
-  return Math.min(top, turnY - dotClearance - 2 - height);
-}
-
 export function layoutSessionTrendCostLabels(items, chartArea, options = {}) {
   if (!Array.isArray(items) || items.length === 0 || !chartArea) return [];
 
@@ -381,6 +370,14 @@ export function layoutSessionTrendCostLabels(items, chartArea, options = {}) {
   const dotClearance = options.dotClearance ?? 10;
   const minTop = areaTop + 2;
   const placed = [];
+  // A wide label can cover a neighboring session's turn marker as well.
+  const dots = items.filter(item => Number.isFinite(item?.x) && Number.isFinite(item.turnY))
+    .map(item => ({
+      left: item.x - dotClearance,
+      top: item.turnY - dotClearance,
+      width: 2 * dotClearance,
+      height: 2 * dotClearance,
+    }));
 
   items.forEach((item, index) => {
     if (!item || !Number.isFinite(item.x) || !Number.isFinite(item.barTopY)) return;
@@ -393,42 +390,40 @@ export function layoutSessionTrendCostLabels(items, chartArea, options = {}) {
     const width = rotated ? labelHeight : labelLength;
     const height = rotated ? labelLength : labelHeight;
     const minLeft = areaLeft + 2;
-    const maxLeft = Math.max(minLeft, areaRight - width - 2);
+    const maxLeft = areaRight - width - 2;
+    const maxTop = areaBottom - height - 2;
+    if (maxLeft < minLeft || maxTop < minTop) return;
     const left = Math.min(maxLeft, Math.max(minLeft, item.x - width / 2));
 
-    let top = liftAboveTurnDot(item.barTopY - 5 - height, height, item.turnY, dotClearance);
-    for (let step = 0; step < 8; step += 1) {
-      const candidate = { left, top, width, height };
-      const blocker = placed.find(prev => boxesOverlap(candidate, prev, gapX, gapY));
-      if (!blocker) break;
-      top = liftAboveTurnDot(
-        Math.min(top, blocker.top - height - gapY),
-        height,
-        item.turnY,
-        dotClearance
-      );
-    }
-
-    const maxTop = Math.max(minTop, areaBottom - height - 2);
-    if (top < minTop) {
-      const insideTop = item.barTopY + 6;
-      const insideCandidate = { left, top: insideTop, width, height };
-      const insideClear = insideTop + height <= maxTop
-        && !boxOverlapsTurnDot(insideTop, height, item.turnY, dotClearance)
-        && !placed.some(prev => boxesOverlap(insideCandidate, prev, gapX, gapY));
-      if (insideClear) {
-        top = insideTop;
+    // Try the nearest free row above the bar, then move down inside it.
+    // Each move clears at least one obstacle in the direction of travel.
+    function findFreeTop(start, direction) {
+      let top = start;
+      while (top >= minTop && top <= maxTop) {
+        const candidate = { left, top, width, height };
+        const dot = dots.find(box => boxesOverlap(candidate, box));
+        const blocker = dot ?? placed.find(box => boxesOverlap(candidate, box, gapX, gapY));
+        if (!blocker) return top;
+        const gap = dot ? 2 : gapY;
+        const next = direction < 0 ? blocker.top - height - gap : blocker.top + blocker.height + gap;
+        if ((next - top) * direction <= 0) break;
+        top = next;
       }
+      return null;
     }
 
-    const clampedTop = Math.min(maxTop, Math.max(minTop, top));
+    const top = findFreeTop(Math.min(maxTop, item.barTopY - 5 - height), -1)
+      ?? findFreeTop(Math.max(minTop, item.barTopY + 6), 1)
+      ?? findFreeTop(minTop, 1);
+    // If the chart is full, the tooltip still provides the exact session cost.
+    if (top === null) return;
     placed.push({
       index,
       label,
       left,
-      top: clampedTop,
+      top,
       centerX: left + width / 2,
-      centerY: clampedTop + height / 2,
+      centerY: top + height / 2,
       width,
       height,
       rotated,
