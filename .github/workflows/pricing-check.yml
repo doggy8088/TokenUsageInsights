@@ -114,7 +114,7 @@ jobs:
             # 內容有變化時另留 comment，讓訂閱者收到通知；只改內文不會發送通知。
             if [ "$(gh issue view "$number" --json body --jq .body)" != "$(cat pricing-report.md)" ]; then
               gh issue edit "$number" --body-file pricing-report.md
-              gh issue comment "$number" --body "定價檢查報告已更新（${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}），請查看 issue 內文。"
+              gh issue comment "$number" --body "定價檢查報告已更新 ( ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} )，請查看 issue 內文。"
             fi
           else
             gh label create pricing-drift --description "Automated pricing drift report" --color FBCA04 2>/dev/null || true
@@ -127,7 +127,7 @@ jobs:
         run: |
           number=$(gh issue list --state open --label pricing-drift --json number --jq '.[0].number // empty')
           if [ -n "$number" ]; then
-            gh issue close "$number" --comment "最新的每日定價檢查已無價格差異、待人工處理的新模型或解析錯誤（${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}）。新模型的價格列若已自動產生，請見 \`${UPDATE_BRANCH}\` 分支的 PR。"
+            gh issue close "$number" --comment "最新的每日定價檢查已無價格差異、待人工處理的新模型或解析錯誤 ( ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} )。新模型的價格列若已自動產生，請見 \`${UPDATE_BRANCH}\` 分支的 PR。"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
