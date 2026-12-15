@@ -4,14 +4,21 @@
 
 ## [未發行]
 
+## [1.11.1] - 2026-12-16
+
 ### 新增與改善
 
-- **GPT-6.3 Astra 費率**：新增標準與 Batch API 費率。輸入超過 272,000 個 token 時，整筆請求套用長上下文費率。Cursor 估價也收錄此模型。
-- **`reset --source-dir` 對不到資料時不再安靜結束**：指定的路徑若既未登錄、也沒有任何殘留列，會以離開碼 `1` 結束並說明可能原因（例如用了相對路徑而被接上目前工作目錄，或根本不是這個資料庫記錄過的根目錄），避免使用者誤以為已經清乾淨；已登錄但沒有殘留列的目錄視為已完成並維持成功，因此同一道命令可重複執行。`reset --help` 與五語系 README 同步補充這個行為。
+- 每日用量趨勢圖在工作階段長條上顯示預估費用。空間不足時，標籤會錯開、旋轉或隱藏，仍可從工具提示查看費用。隱藏總 Token 後，縱軸會依快取用量重新縮放。
+- 新增 GPT-6.3 Astra 的標準與 Batch API 費率及 Cursor 估價。輸入超過 272,000 個 token 時，整筆請求套用長上下文費率。定價檢查也能辨識以完整數字表示的門檻。
+
+### 修正
+
+- 修正 GitHub Actions 更新或關閉定價檢查議題時，留言中的執行紀錄連結可能包含後續中文標點和文字的問題。
 
 ### 相容性
 
-- 離開碼語意維持不變：`0` 成功、`1` 執行失敗、`2` 用法錯誤；本次只是把「路徑在資料庫中完全沒有痕跡」從原本的靜默成功改判為執行失敗。
+- 執行 `reset --source-dir` 並指定 `--agent` 時，若路徑未登錄且沒有殘留資料，現在會說明原因並回傳離開碼 `1`。未指定 `--agent` 時，未登錄的路徑仍回傳用法錯誤 `2`。已登錄且清空的目錄仍回傳 `0`，可重複執行。使用自動化腳本時，請確認指定的路徑與資料庫記錄一致。
+- 無須遷移資料庫或變更環境變數。
 
 ## [1.11.0] - 2026-11-29
 
@@ -1342,7 +1349,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...HEAD
+[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.1...HEAD
+[1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.8.2...v1.9.0
