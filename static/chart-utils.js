@@ -334,3 +334,101 @@ export function aggregateDailyTokenCandles(
 
   return buckets;
 }
+
+export function formatChartCostLabel(cost) {
+  const value = Math.max(0, Number(cost) || 0);
+  if (value === 0) return '$0';
+  if (value < 0.0001) return '<$0.0001';
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
+function boxesOverlap(boxA, boxB, gapX = 0, gapY = 0) {
+  return boxA.left - gapX < boxB.left + boxB.width
+    && boxA.left + boxA.width + gapX > boxB.left
+    && boxA.top - gapY < boxB.top + boxB.height
+    && boxA.top + boxA.height + gapY > boxB.top;
+}
+
+export function layoutSessionTrendCostLabels(items, chartArea, options = {}) {
+  if (!Array.isArray(items) || items.length === 0 || !chartArea) return [];
+
+  const areaLeft = Number(chartArea.left) || 0;
+  const areaRight = Number(chartArea.right) || 0;
+  const areaTop = Number(chartArea.top) || 0;
+  const areaBottom = Number(chartArea.bottom) || 0;
+  const areaWidth = Math.max(1, areaRight - areaLeft);
+  const slotWidth = Number.isFinite(options.slotWidth)
+    ? options.slotWidth
+    : areaWidth / items.length;
+  const rotateThreshold = options.rotateThreshold ?? 26;
+  const rotated = slotWidth < rotateThreshold;
+  const paddingX = options.paddingX ?? 2;
+  const labelHeight = options.labelHeight ?? 12;
+  const gapX = options.gapX ?? 3;
+  const gapY = options.gapY ?? 3;
+  const dotClearance = options.dotClearance ?? 10;
+  const minTop = areaTop + 2;
+  const placed = [];
+  // A wide label can cover a neighboring session's turn marker as well.
+  const dots = items.filter(item => Number.isFinite(item?.x) && Number.isFinite(item.turnY))
+    .map(item => ({
+      left: item.x - dotClearance,
+      top: item.turnY - dotClearance,
+      width: 2 * dotClearance,
+      height: 2 * dotClearance,
+    }));
+
+  items.forEach((item, index) => {
+    if (!item || !Number.isFinite(item.x) || !Number.isFinite(item.barTopY)) return;
+
+    const label = String(item.label ?? '');
+    const textWidth = Number.isFinite(item.labelWidth)
+      ? item.labelWidth
+      : label.length * (rotated ? 5.5 : 6);
+    const labelLength = Math.max(14, Math.ceil(textWidth + paddingX * 2));
+    const width = rotated ? labelHeight : labelLength;
+    const height = rotated ? labelLength : labelHeight;
+    const minLeft = areaLeft + 2;
+    const maxLeft = areaRight - width - 2;
+    const maxTop = areaBottom - height - 2;
+    if (maxLeft < minLeft || maxTop < minTop) return;
+    const left = Math.min(maxLeft, Math.max(minLeft, item.x - width / 2));
+
+    // Try the nearest free row above the bar, then move down inside it.
+    // Each move clears at least one obstacle in the direction of travel.
+    function findFreeTop(start, direction) {
+      let top = start;
+      while (top >= minTop && top <= maxTop) {
+        const candidate = { left, top, width, height };
+        const dot = dots.find(box => boxesOverlap(candidate, box));
+        const blocker = dot ?? placed.find(box => boxesOverlap(candidate, box, gapX, gapY));
+        if (!blocker) return top;
+        const gap = dot ? 2 : gapY;
+        const next = direction < 0 ? blocker.top - height - gap : blocker.top + blocker.height + gap;
+        if ((next - top) * direction <= 0) break;
+        top = next;
+      }
+      return null;
+    }
+
+    const top = findFreeTop(Math.min(maxTop, item.barTopY - 5 - height), -1)
+      ?? findFreeTop(Math.max(minTop, item.barTopY + 6), 1)
+      ?? findFreeTop(minTop, 1);
+    // If the chart is full, the tooltip still provides the exact session cost.
+    if (top === null) return;
+    placed.push({
+      index,
+      label,
+      left,
+      top,
+      centerX: left + width / 2,
+      centerY: top + height / 2,
+      width,
+      height,
+      rotated,
+    });
+  });
+
+  return placed;
+}
