@@ -12860,13 +12860,14 @@ mod tests {
         init_db(&conn).unwrap();
         let mut check = |path: &Path| {
             sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
-            let result: (u64, u64, String) = conn.query_row(
+            let (rows, tokens, stored_path): (u64, u64, String) = conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(delta_total), 0), COALESCE(MAX(transcript_path), '')
                  FROM usage_entries WHERE assistant_type = 'codex'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).unwrap();
-            assert_eq!(result, (1, 1200, path.to_string_lossy().into_owned()));
+            assert_eq!((rows, tokens), (1, 1200));
+            assert_eq!(Path::new(&stored_path), path);
         };
         check(&compressed);
         fs::rename(&compressed, &archived).unwrap();
