@@ -12,7 +12,7 @@ mod codex;
 mod cursor;
 
 use claude::{find_claude_session_files, parse_claude_session_file};
-use codex::{find_codex_session_files, parse_codex_session_file_with_diagnostics};
+use codex::parse_codex_session_file_with_diagnostics;
 pub(crate) use cursor::parse_cursor_timestamp;
 #[cfg(test)]
 use cursor::sync_cursor_usage_logs;
@@ -75,18 +75,20 @@ pub(crate) fn load_sync_state_for_prefix(
 }
 
 fn find_jsonl_files(dir: &Path) -> Vec<PathBuf> {
+    find_transcript_files(dir, |path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    })
+}
+
+fn find_transcript_files(dir: &Path, accept: fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                files.extend(find_jsonl_files(&path));
-            } else if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-            {
+                files.extend(find_transcript_files(&path, accept));
+            } else if path.is_file() && accept(&path) {
                 files.push(path);
             }
         }
@@ -324,9 +326,7 @@ const CODEX_ROLLOUT_IMPORT_DEDUPE_DELETE_SQL: &str = "DELETE FROM usage_entries
                    OR imported.import_batch_id IS NOT NULL)
        )";
 
-/// Every Codex rollout transcript is named `rollout-<timestamp>-<session>
-/// [_<rollout>].jsonl`. Other files can live in the same directories, so only
-/// this prefix may become a rollout identity.
+/// Only Codex rollouts, whether plain or compressed, get a rollout identity.
 const CODEX_ROLLOUT_FILE_PREFIX: &str = "rollout-";
 const COPILOT_SOURCE_KIND_MIGRATION_KEY: &str = "migration:copilot_source_kind_v1";
 
@@ -6361,28 +6361,16 @@ fn load_codex_transcript_paths(conn: &Connection) -> Result<HashMap<String, Vec<
 
 /// Stable identity of one Codex rollout transcript.
 ///
-/// Codex writes every transcript as
-/// `rollout-<timestamp>-<session>[_<rollout>].jsonl` and keeps that file name
-/// when it moves a session from `sessions` to `archived_sessions`. The file
-/// name therefore identifies one transcript across directory moves, keeps
-/// continuation segments of one session apart, and collapses copied
-/// transcripts of the same rollout into a single identity.
+/// Moving or compressing a rollout does not change its identity. Preserve the
+/// optional rollout segment so continuations of a session stay distinct.
 ///
-/// Only that documented prefix yields an identity. Other `.jsonl` files can
+/// Only the `rollout-` prefix yields an identity. Other `.jsonl` files can
 /// live in the Codex directories, and an imported row can carry a path from
 /// another machine, so adopting them as rollouts would let a later local file
 /// with the same name purge unrelated rows.
 fn codex_rollout_identity(path: &str) -> Option<String> {
     let file_name = path.rsplit(['/', '\\']).next()?;
-    let (stem, extension) = file_name.rsplit_once('.')?;
-
-    // Codex always writes rollouts as `.jsonl`, so another extension (or none)
-    // can only come from an unrelated file that happens to share the name.
-    if !extension.eq_ignore_ascii_case("jsonl") {
-        return None;
-    }
-
-    let stem = stem.trim();
+    let stem = crate::codex_rollout::stem(file_name)?.trim();
 
     if !stem.starts_with(CODEX_ROLLOUT_FILE_PREFIX) {
         return None;
@@ -6397,13 +6385,19 @@ struct CodexTranscript {
     path: PathBuf,
     identity: String,
     size: u64,
+    compressed: bool,
     active: bool,
 }
 
 fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
     let mut transcripts = Vec::new();
 
-    for filepath in find_codex_session_files(dir) {
+    for filepath in find_transcript_files(dir, |path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::codex_rollout::stem)
+            .is_some()
+    }) {
         let Ok(metadata) = fs::metadata(&filepath) else {
             continue;
         };
@@ -6412,6 +6406,7 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
         };
 
         transcripts.push(CodexTranscript {
+            compressed: crate::codex_rollout::is_compressed(&filepath),
             path: filepath,
             identity,
             size: metadata.len(),
@@ -6422,12 +6417,12 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
     transcripts
 }
 
-/// Rank transcripts that share one rollout identity so that the most complete
-/// copy wins: more content first, then the live `sessions` directory (Codex
-/// only moves a transcript to `archived_sessions` once it stops appending to
-/// it), and finally the path so the choice never depends on directory order.
-fn codex_transcript_canonical_rank(transcript: &CodexTranscript) -> (u64, bool, String) {
+/// Prefer the plain rollout when both forms exist, as Codex does. Compressed
+/// byte counts are not comparable to plain ones. Within a format, keep the
+/// existing size, active directory and deterministic path tie-breakers.
+fn codex_transcript_canonical_rank(transcript: &CodexTranscript) -> (bool, u64, bool, String) {
     (
+        !transcript.compressed,
         transcript.size,
         transcript.active,
         transcript.path.to_string_lossy().into_owned(),
@@ -9358,7 +9353,8 @@ pub fn rollback_usage_import_batch(
         };
         for stem in rolled_back_stems {
             tx.execute(
-                "DELETE FROM sync_state WHERE filename LIKE ? ESCAPE '\\'",
+                "DELETE FROM sync_state WHERE filename LIKE ?1 ESCAPE '\\'
+                    OR filename LIKE (?1 || '.zst') ESCAPE '\\'",
                 params![format!("codex:%{}.jsonl", escape_like_pattern(&stem))],
             )
             .map_err(|e| format!("清除 Codex 同步狀態失敗: {e}"))?;
@@ -12841,6 +12837,96 @@ mod tests {
     }
 
     #[test]
+    fn codex_zstd_rollout_survives_archiving_and_plain_copy_without_double_counting() {
+        let root = temp_jsonl_path("codex-zstd").with_extension("");
+        let sessions = root.join("sessions/2026/12/01");
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let plain = sessions.join("rollout-test.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let archived = archive.join("rollout-test.jsonl.zst");
+        let content = format!(
+            "{}\n{}\n",
+            codex_session_meta("test"),
+            codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200)
+        );
+        fs::write(
+            &compressed,
+            zstd::encode_all(content.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let mut check = |path: &Path| {
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            let (rows, tokens, stored_path): (u64, u64, String) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(delta_total), 0), COALESCE(MAX(transcript_path), '')
+                 FROM usage_entries WHERE assistant_type = 'codex'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!((rows, tokens), (1, 1200));
+            assert_eq!(Path::new(&stored_path), path);
+        };
+        check(&compressed);
+        fs::rename(&compressed, &archived).unwrap();
+        check(&archived);
+        fs::write(&plain, &content).unwrap();
+        check(&plain);
+        fs::remove_file(&plain).unwrap();
+        check(&archived);
+        check(&archived);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_zstd_incomplete_frame_or_json_never_replaces_stored_turns() {
+        let root = temp_jsonl_path("codex-damaged").with_extension("");
+        let archive = root.join("archived_sessions/rollout-demo.jsonl.zst");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let event = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        let next = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+        let first = zstd::encode_all(format!("{event}\n").as_bytes(), 1).unwrap();
+        let last = zstd::encode_all(format!("{next}\n").as_bytes(), 1).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let mut sync = |data: &[u8]| {
+            fs::write(&archive, data).unwrap();
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(delta_total), 0) FROM usage_entries
+                 WHERE assistant_type='codex' AND session_id='demo'",
+                [],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .unwrap()
+        };
+        let frames = [first.as_slice(), last.as_slice()].concat();
+        assert_eq!(sync(&frames[..frames.len() - 1]), (0, 0));
+        assert_eq!(sync(&frames), (2, 1750));
+        let malformed = zstd::encode_all(format!("{event}\n{{").as_bytes(), 1).unwrap();
+        for bad in [
+            b"invalid zstd".as_slice(),
+            &malformed,
+            &frames[..frames.len() - 1],
+        ] {
+            assert_eq!(sync(bad), (2, 1750));
+            assert!(crate::session_details::parse_session_timeline_file(
+                "codex",
+                "codex-cli",
+                &archive,
+                &HashMap::new(),
+                None,
+                None,
+                None,
+            )
+            .is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn codex_rollout_identity_follows_the_transcript_file_name() {
         assert_eq!(
             codex_rollout_identity(
@@ -12873,8 +12959,20 @@ mod tests {
             codex_rollout_identity(r"C:\Users\u\.codex\archived_sessions\history.jsonl"),
             None
         );
-        // Only `.jsonl` rollouts exist, so an unrelated file that happens to
-        // carry the same stem must not share the identity of the real rollout.
+        assert_eq!(
+            codex_rollout_identity(r"C:\archive\rollout-g.JSONL.ZST"),
+            codex_rollout_identity("rollout-g.jsonl")
+        );
+        for name in [
+            "rollout-g.zst",
+            "rollout-g.txt.zst",
+            "rollout-g.jsonl.zst.zst",
+            "notes.jsonl.zst",
+            "rollout-g.jsonl.gz",
+        ] {
+            assert_eq!(codex_rollout_identity(name), None);
+        }
+        // Unrelated files must not share the identity of the real rollout.
         assert_eq!(
             codex_rollout_identity("/tmp/.codex/uploads/rollout-2026-09-11T00-06-46-abc.txt"),
             None
@@ -13748,7 +13846,8 @@ mod tests {
 
         conn.execute(
             "INSERT INTO sync_state (filename, last_synced_size, last_synced_time)
-             VALUES ('codex:sessions/2026/09/11/rollout-2026-09-11T00-06-46-rolled.jsonl', 10, 0)",
+             VALUES ('codex:sessions/2026/09/11/rollout-2026-09-11T00-06-46-rolled.jsonl', 10, 0),
+                    ('codex:archived_sessions/rollout-2026-09-11T00-06-46-rolled.jsonl.zst', 9, 0)",
             [],
         )
         .unwrap();
@@ -13765,7 +13864,7 @@ mod tests {
 
         let rolled_back_state: u64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE filename LIKE '%rolled.jsonl'",
+                "SELECT COUNT(*) FROM sync_state WHERE filename LIKE '%rolled.jsonl%'",
                 [],
                 |row| row.get(0),
             )

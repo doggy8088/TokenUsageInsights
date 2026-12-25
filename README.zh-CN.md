@@ -284,6 +284,8 @@ $env:VSCODE_USER_DATA_DIR = "C:\path\to\vscode-user-data"; & "$HOME\bin\token-us
 ~/.codex/archived_sessions
 ```
 
+这两个目录都支持 `.jsonl` 和 Zstandard 压缩的 `.jsonl.zst`。看板直接读取压缩文件。同一份 rollout 的两种格式同时存在时，优先读取原文件，用量只计算一次。
+
 使用方式：
 
 1. 先正常使用 Codex Desktop 或 Codex CLI 创建至少一个 Session。
