@@ -284,6 +284,8 @@ The dashboard scans these directories directly:
 ~/.codex/archived_sessions
 ```
 
+Both directories support plain `.jsonl` and Zstandard-compressed `.jsonl.zst` rollouts. The dashboard reads compressed files directly. When both forms exist, it prefers the plain file and counts the rollout once.
+
 Usage:
 
 1. Use Codex Desktop or Codex CLI normally to create at least one session.

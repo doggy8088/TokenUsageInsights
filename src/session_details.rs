@@ -113,7 +113,22 @@ pub(crate) fn parse_session_timeline_file(
             copilot_agent_filter,
             copilot_session_model,
         ),
-        "codex" => parse_codex_timeline(reader, db_entries, &mut timeline, &mut metadata),
+        "codex" => crate::codex_rollout::reader(filepath, reader)
+            .and_then(|reader| {
+                parse_codex_timeline(
+                    reader,
+                    crate::codex_rollout::is_compressed(filepath),
+                    db_entries,
+                    &mut timeline,
+                    &mut metadata,
+                )
+            })
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("讀取 Codex 紀錄失敗: {error}"),
+                )
+            })?,
         "claude" => parse_claude_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "cursor" => parse_cursor_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "grok" => parse_grok_timeline(reader, db_entries, &mut timeline, &mut metadata),
@@ -591,10 +606,12 @@ mod tests {
         let mut timeline = Vec::new();
         parse_codex_timeline(
             transcript.as_bytes(),
+            false,
             &HashMap::new(),
             &mut timeline,
             &mut HashMap::new(),
-        );
+        )
+        .unwrap();
         let events = legacy_timeline("codex", timeline);
         assert_eq!(events.len(), 7);
         assert_eq!(events[0].event_data["status_type"], "session_start");

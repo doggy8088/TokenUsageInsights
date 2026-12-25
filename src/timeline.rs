@@ -1170,10 +1170,11 @@ fn codex_tool_arguments(payload: &serde_json::Value) -> serde_json::Value {
 
 pub fn parse_codex_timeline(
     reader: impl BufRead,
+    compressed: bool,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
-) {
+) -> std::io::Result<()> {
     let mut current_model = "GPT-5.3-Codex".to_string();
     let mut current_turn_no = 0u32;
     let mut next_agent_turn_no = 1u32;
@@ -1184,12 +1185,16 @@ pub fn parse_codex_timeline(
     let mut reasoning_effort: Option<String> = None;
 
     for line_res in reader.lines() {
+        // A plain live file may end mid-record. A damaged archive must never
+        // replace an existing search index with only the readable prefix.
         let line = match line_res {
             Ok(line) => line,
+            Err(error) if compressed => return Err(error),
             Err(_) => continue,
         };
         let event: serde_json::Value = match serde_json::from_str(&line) {
             Ok(value) => value,
+            Err(error) if compressed && !line.trim().is_empty() => return Err(error.into()),
             Err(_) => continue,
         };
 
@@ -1481,6 +1486,7 @@ pub fn parse_codex_timeline(
         "selected_model".to_string(),
         serde_json::Value::String(current_model),
     );
+    Ok(())
 }
 
 fn claude_text_from_content(content: &serde_json::Value) -> String {

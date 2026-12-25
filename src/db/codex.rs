@@ -17,10 +17,6 @@ struct CodexTokenUsage {
     total_tokens: u64,
 }
 
-pub(super) fn find_codex_session_files(dir: &Path) -> Vec<PathBuf> {
-    find_jsonl_files(dir)
-}
-
 fn codex_content_to_text(content: &serde_json::Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_string();
@@ -177,10 +173,13 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     filepath: &Path,
 ) -> Result<CodexSessionParse, String> {
     let file = File::open(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
-    let reader = BufReader::new(file);
+    let reader = crate::codex_rollout::reader(filepath, BufReader::new(file))
+        .map_err(|e| format!("無法開啟 Codex 紀錄: {e}"))?;
+    let compressed = crate::codex_rollout::is_compressed(filepath);
     let fallback_session_id = filepath
-        .file_stem()
-        .and_then(|stem| stem.to_str())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::codex_rollout::stem)
         .unwrap_or("unknown-session")
         .trim_start_matches("rollout-")
         .to_string();
@@ -205,6 +204,9 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     for line_res in reader.lines() {
         let line = match line_res {
             Ok(line) => line,
+            // A decoder can report an error after emitting valid turns. Do
+            // not replace previously stored usage with a partial archive.
+            Err(error) if compressed => return Err(format!("Codex 紀錄解壓縮失敗: {error}")),
             Err(_) => {
                 malformed_lines += 1;
                 continue;
@@ -372,6 +374,11 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
         }
     }
 
+    if compressed && malformed_lines != 0 {
+        return Err(format!(
+            "Codex 壓縮紀錄包含 {malformed_lines} 行無效的 JSONL"
+        ));
+    }
     let session_name = subagent_task_name.or_else(|| session_name_selector.into_name());
 
     // Self-parent detection compares the trimmed forms too (PRRT_kwDOTOgsec6yUXNe):
