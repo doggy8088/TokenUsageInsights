@@ -640,10 +640,22 @@ test('parseTieredTable 讀取短／長上下文欄位並略過舊格式列', () 
 test('GPT-5.6 Sol 文件以大於符號標示長上下文門檻，不能把等於或小於當成超過', () => {
   assert.equal(parseContextThresholdK('- Prompts with >272K input tokens are priced at 2x input and 1.5x output.'), 272);
   assert.equal(parseContextThresholdK('Prompts with > 272,000 input tokens'), 272);
+  assert.equal(parseContextThresholdK('For requests with > 200K input tokens, rates double.'), 200);
   assert.equal(parseContextThresholdK('Prompts with >=272K input tokens'), null);
   assert.equal(parseContextThresholdK('Prompts with <272K input tokens'), null);
   assert.equal(parseContextThresholdK('Prompts with >272K output tokens'), null);
   assert.equal(parseContextThresholdK('<strong>272K input tokens</strong>'), null);
+});
+
+test('Markdown 引用不會蓋過後面的長上下文計價門檻', () => {
+  const quote = '> 128K input tokens and 16K output tokens are used in this example.';
+  assert.equal(parseContextThresholdK(quote), null);
+  assert.equal(parseContextThresholdK(quote + '\n\nAbove 272,000 input tokens, long-context rates apply.'), 272);
+  assert.equal(parseContextThresholdK(quote + '\r\n\r\n- Prompts with >272K input tokens are priced at 2x input.'), 272);
+  assert.equal(parseContextThresholdK('  > 128K input tokens\n> 16K output tokens'), null);
+  assert.equal(parseContextThresholdK('>  \n128K input tokens'), null);
+  assert.equal(parseContextThresholdK('Prompts with\n> 128K input tokens'), null);
+  assert.equal(parseContextThresholdK('<span >128K input tokens</span>'), null);
 });
 
 test('parseContextThresholdK、formatPrice 與 openaiDisplayName', () => {

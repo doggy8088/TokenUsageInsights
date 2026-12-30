@@ -8,10 +8,11 @@
 
 - 補上 [Claude Opus 5.6、Opus 5.6 Fast 與 Sonnet 5.6](https://platform.claude.com/docs/en/about-claude/pricing) 的價格，避免誤用 Claude 5 的費率。快取讀取按各模式輸入單價的 5% 估算。
 - 校正 [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) 費率。輸入含快取讀取合計超過 272,000 個 Token 時，整筆請求套用長上下文費率。`gpt-5.6` 和專案原有的兩個 Daybreak Blue 別名沿用相同規則。每日定價檢查也能讀取官方文件的 `>272K` 寫法（[#88](https://github.com/doggy8088/TokenUsageInsights/issues/88)）。
+- 修正 `config.yaml` 的模型別名比對。同一模型有多個計價分段或部署時，`5.6-sol` 這類能唯一識別模型的簡稱仍可使用。
 
 ### 資料影響
 
-- 重新查詢報表時，以上模型的既有紀錄會依新費率估算費用。Token 用量不變，無須重新匯入或遷移資料庫。
+- 重新查詢報表時，只有使用內建費率估算的紀錄會套用新費率。供應商回報的實際費用仍優先採用，`config.yaml` 的自訂單價也會保留。Token 用量不變，無須重新匯入或遷移資料庫。
 
 ## [1.11.2] - 2026-12-31
 
