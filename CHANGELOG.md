@@ -11,6 +11,7 @@
 - 補上 [Gemini Helium](https://aistudio.google.com/docs/pricing#gemini-helium) 與 [Ollama Cloud 的 ergo](https://ollama.com/library/ergo) 費率，支援 `gemini-helium-high` 和 `ergo:cloud` 等名稱。[Gemini Neon](https://aistudio.google.com/docs/pricing#gemini-4-neon) 和舊名 `Gemini 4 Neon` 採用相同費率，修正 `Gemini Neon (High)` 等名稱找不到價格規則的問題。
 - 費用標準表保留單價的小數精度，例如 Helium 與 ergo 每百萬個快取輸入 Token 分別顯示為 0.075 與 0.033 美元。
 - 每日定價檢查支援 Google AI Studio 的 HTML 費率表，以及 [Antigravity](https://antigravity.google/docs/models/) 省略版本號的 Gemini 模型名稱。AI Studio 未列出 Argon 費率時，仍檢查價格表是否收錄 Argon 和對應的 Orchestrator。
+- 發布後若 npm 已列出新版本但壓縮檔尚未開放下載，npx 安裝驗證最多嘗試 20 次，成功即結束，不會重複發布套件。
 
 ### 資料影響
 

@@ -405,8 +405,8 @@ jobs:
     env:
       TOKEN_USAGE_INSIGHTS_RELEASE_ASSET_RETRIES: "12"
       TOKEN_USAGE_INSIGHTS_RELEASE_ASSET_RETRY_DELAY_MS: "10000"
-      # npm Registry 完成發行後仍需時間同步，指數退避最多等待約 430 秒（10+20+40+60×6）。
-      NPM_VERIFY_MAX_ATTEMPTS: "10"
+      # 版本資訊可能先於壓縮檔上線。只重試下載與執行驗證，累計最多等待 1,030 秒（10+20+40+60×16）。
+      NPM_VERIFY_MAX_ATTEMPTS: "20"
       NPM_VERIFY_INITIAL_DELAY_SECONDS: "10"
       NPM_VERIFY_MAX_DELAY_SECONDS: "60"
 
