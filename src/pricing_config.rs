@@ -1,5 +1,5 @@
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::pricing::{parse_threshold_rule, PricingEntry, PricingRule};
@@ -317,43 +317,39 @@ fn resolve_alias<'a>(
     }
 }
 
-/// 在現有規則中找出別名目標的標籤：先精確比對基底名稱，再退回唯一的 contains 比對。
+/// 優先採用完整的基底名稱，只有子字串能唯一識別模型時才接受簡稱。
 fn find_target_label(
     target: &str,
     target_base: &str,
     rules: &[PricingRule],
 ) -> Result<String, String> {
-    let mut exact_generic: Option<&str> = None;
-    let mut exact_any: Option<&str> = None;
-    let mut contains: Vec<&str> = Vec::new();
+    let mut matches = BTreeMap::new();
     for rule in rules {
         let (base, threshold) = parse_threshold_rule(&rule.model_name);
-        if base.is_empty() {
+        if base.is_empty() || (!base.contains(target_base) && !target_base.contains(&base)) {
             continue;
         }
-        if base == target_base {
-            if exact_any.is_none() {
-                exact_any = Some(rule.model_name.as_str());
-            }
-            if threshold.is_none() && exact_generic.is_none() {
-                exact_generic = Some(rule.model_name.as_str());
-            }
-        } else if base.contains(target_base) || target_base.contains(&base) {
-            contains.push(rule.model_name.as_str());
+        // 同一模型的分段和部署列共用一個候選。顯示時優先取第一筆無門檻的規則，
+        // 實際計價仍由 PreparedPricingRules 依請求的 Token 數選擇分段。
+        let label = rule.model_name.as_str();
+        let (selected, tiered) = matches.entry(base).or_insert((label, threshold.is_some()));
+        if *tiered && threshold.is_none() {
+            *selected = label;
+            *tiered = false;
         }
     }
 
-    if let Some(label) = exact_generic.or(exact_any) {
+    if let Some(&(label, _)) = matches.get(target_base) {
         return Ok(label.to_string());
     }
-    if contains.len() == 1 {
-        return Ok(contains[0].to_string());
-    }
-    if contains.len() > 1 {
-        let candidates = contains
-            .iter()
+    if let Some(&(label, _)) = matches.values().next() {
+        if matches.len() == 1 {
+            return Ok(label.to_string());
+        }
+        let candidates = matches
+            .values()
             .take(3)
-            .map(|label| format!("「{label}」"))
+            .map(|(label, _)| format!("「{label}」"))
             .collect::<Vec<_>>()
             .join("、");
         return Err(format!(
@@ -540,6 +536,67 @@ mod tests {
             "{:?}",
             overrides.warnings
         );
+    }
+
+    #[test]
+    fn partial_alias_uses_one_model_across_tiers_and_deployments() {
+        let base = vec![
+            rule("gpt-5.6-sol (<272k)", 5.0, 0.5, 30.0),
+            rule("gpt-5.6-sol (>272k)", 10.0, 1.0, 45.0),
+            rule("gpt-5.6-sol", 5.0, 0.5, 30.0),
+            rule("GPT-5.6 Sol", 5.0, 0.5, 30.0),
+        ];
+        let overrides = parse("pricing:\n  models:\n    corp-llm: '5.6-sol'\n", &base);
+        assert!(overrides.warnings.is_empty(), "{:?}", overrides.warnings);
+        assert_eq!(overrides.alias_targets[0].1, "gpt-5.6-sol");
+        assert_eq!(overrides.entries[0].input_price, 5.0);
+
+        let rules =
+            crate::pricing::PreparedPricingRules::from_rules_with_aliases(base, overrides.aliases);
+        for (cached, expected) in [(72_000, 1.156), (72_001, 2.252_001)] {
+            let cost = rules
+                .calculate_cost("corp-llm · high", 200_000, 4_000, cached, 0, 0)
+                .unwrap();
+            assert!((cost - expected).abs() < 1e-9, "{cached}: {cost}");
+        }
+    }
+
+    #[test]
+    fn partial_alias_reports_distinct_models_and_keeps_exact_matches() {
+        let base = [
+            rule("GPT-5.6", 5.0, 0.5, 30.0),
+            rule("GPT-5.6 Sol (<272k)", 5.0, 0.5, 30.0),
+            rule("GPT-5.6 Sol (>272k)", 10.0, 1.0, 45.0),
+            rule("GPT-5.6 Sol", 5.0, 0.5, 30.0),
+            rule("gpt-5.6-sol", 5.0, 0.5, 30.0),
+            rule("GPT-5.6 Terra", 2.0, 0.2, 12.0),
+        ];
+        let overrides = parse(
+            "pricing:\n  models:\n    ambiguous: '5.6'\n    exact: 'gpt-5.6-sol'\n",
+            &base,
+        );
+        assert_eq!(overrides.warnings.len(), 1);
+        let warning = &overrides.warnings[0];
+        assert!(warning.contains("對應到多個價格規則"), "{warning}");
+        assert_eq!(warning.matches("GPT-5.6 Sol").count(), 1, "{warning}");
+        assert!(warning.contains("GPT-5.6 Terra"), "{warning}");
+        assert_eq!(overrides.aliases.len(), 1);
+        assert_eq!(overrides.alias_targets[0].1, "GPT-5.6 Sol");
+    }
+
+    #[test]
+    fn partial_alias_prefers_custom_prices_even_with_packaged_tiers() {
+        let base = [
+            rule("GPT-5.6 Sol (>272k)", 10.0, 1.0, 45.0),
+            rule("GPT-5.6 Sol", 5.0, 0.5, 30.0),
+        ];
+        let overrides = parse(
+            "pricing:\n  models:\n    gpt-5.6-sol: { input: 3, output: 12 }\n    corp-llm: '5.6-sol'\n",
+            &base,
+        );
+        assert!(overrides.warnings.is_empty(), "{:?}", overrides.warnings);
+        assert_eq!(overrides.alias_targets[0].1, "gpt-5.6-sol");
+        assert_eq!(overrides.entries[1].input_price, 3.0);
     }
 
     #[test]

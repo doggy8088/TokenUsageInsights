@@ -1,34 +1,26 @@
-# GPT-Daybreak-Blue API 定價研究與別名對照
+# GPT-5.6 Sol 與 Daybreak Blue 的費用估算
 
-研究日期：2026-09-06
-資料範圍：OpenAI 模型命名、官方牌價對照及使用者使用量記錄
-觸發原因：Codex 使用量記錄出現 `gpt-daybreak-blue-latest` 模型名稱（session_id=01a06d15-a222-7bc2-9c0b-19ec24de2c80 turn_no=6），`pricing.csv` 缺少對應條目，導致「找不到可用的模型價格規則」錯誤。
+2026-12-31 依 [OpenAI API 定價表](https://developers.openai.com/api/docs/pricing)和 [GPT-5.6 Sol 模型文件](https://developers.openai.com/api/docs/models/gpt-5.6-sol)重新核對 [#88](https://github.com/doggy8088/TokenUsageInsights/issues/88) 的費率差異。
 
----
+* * *
 
-## 結論
+## 哪些名稱沿用 Sol 費率
 
-**`gpt-daybreak-blue-latest` 與 `gpt-daybreak-blue` 費率完全等同於 `gpt-5.6-sol`。**
+- OpenAI 將 `gpt-5.6` 指向 `gpt-5.6-sol`。Terra 和 Luna 各有自己的規則。
+- [OpenAI 的 Daybreak 文件](https://developers.openai.com/api/docs/guides/daybreak)說明如何搭配 `gpt-5.6-sol` 使用 Daybreak Blue。對於日誌只記錄 `gpt-daybreak-blue` 或 `gpt-daybreak-blue-latest` 的情況，本專案沿用[先前的對應方式](https://github.com/doggy8088/TokenUsageInsights/commit/bb56169)，以 Sol 費率估算。查無這兩個舊名稱的獨立官方價目表。
+- 若日誌已提供具體模型 ID，直接按該模型計價。Cursor 欄位依專案慣例列出標準費率供估算。
 
-單位為美元／100 萬 Token（Global 區域）：
-- **輸入（Input）：** 每 100 萬 Token 5.00 美元
-- **快取內容輸入（Cached Input）：** 每 100 萬 Token 0.50 美元
-- **輸出（Output）：** 每 100 萬 Token 30.00 美元
-- **批次 API（Batch API）：** N/A
+* * *
 
----
+## 如何選擇費率
 
-## `pricing.csv` 採用的費率
+單位為每百萬 Token 的美元價格。[價格表](../../pricing.csv)中的順序為輸入、快取讀取、輸出。
 
-| 模型名稱 | 部署類型 | 單位 | 輸入 | 快取輸入 | 輸出 | 批次 API |
-|---|---|---|---:|---:|---:|---|
-| gpt-daybreak-blue-latest | Global | 1M Tokens | 5.00 | 0.50 | 30.00 | N/A |
-| gpt-daybreak-blue | Global | 1M Tokens | 5.00 | 0.50 | 30.00 | N/A |
-| gpt-daybreak-blue-latest | Cursor | 1M Tokens | 5.00 | 0.50 | 30.00 | N/A |
+| 單筆請求的輸入總數 | 輸入 | 快取讀取 | 輸出 | Sol Batch 輸入／快取讀取／輸出 |
+|---|---:|---:|---:|---|
+| 不超過 272,000 | 5.00 | 0.50 | 30.00 | 2.50／0.25／15.00 |
+| 超過 272,000 | 10.00 | 1.00 | 45.00 | 5.00／0.50／22.50 |
 
----
+[估算程式](../../src/pricing.rs)將未快取輸入和快取讀取相加，依總數決定整筆請求的費率。輸出 Token 不計入門檻。Batch 欄位供費用標準表查閱，兩個舊 Daybreak Blue 名稱保留 `N/A`。
 
-## 說明
-
-1. `gpt-daybreak-blue` 為對應 `gpt-5.6-sol` 之專案／預覽別名代號，各項 Token 費率結構與 `gpt-5.6-sol` 官方標準牌價完全一致。
-2. 同時收錄 `gpt-daybreak-blue-latest` 與基礎前綴 `gpt-daybreak-blue`，使大小寫與包含後綴（如 `:cloud`、`-latest`）之呼叫皆可正確計算成本。
+例如一筆請求有 200,000 個未快取輸入和 4,000 個輸出 Token。快取讀取為 72,000 時，估算為 1.156 美元。快取讀取增加到 72,001 時，整筆改用長上下文費率，估算為 2.252001 美元。
