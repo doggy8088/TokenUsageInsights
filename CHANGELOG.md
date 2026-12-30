@@ -4,11 +4,17 @@
 
 ## [未發行]
 
+## [1.11.2] - 2026-12-31
+
 ### 修正
 
-- 補上 [Gemini Helium](https://aistudio.google.com/docs/pricing#gemini-helium) 與 [Ollama Cloud 的 ergo](https://ollama.com/library/ergo) 費率，並讓 [Gemini Neon](https://aistudio.google.com/docs/pricing#gemini-4-neon) 和舊名 `Gemini 4 Neon` 採用相同費率。更新價格表後，重新查詢即可估算既有用量，無須重新匯入。
+- 補上 [Gemini Helium](https://aistudio.google.com/docs/pricing#gemini-helium) 與 [Ollama Cloud 的 ergo](https://ollama.com/library/ergo) 費率，支援 `gemini-helium-high` 和 `ergo:cloud` 等名稱。[Gemini Neon](https://aistudio.google.com/docs/pricing#gemini-4-neon) 和舊名 `Gemini 4 Neon` 採用相同費率，修正 `Gemini Neon (High)` 等名稱找不到價格規則的問題。
 - 費用標準表保留單價的小數精度，例如 Helium 與 ergo 每百萬個快取輸入 Token 分別顯示為 0.075 與 0.033 美元。
 - 每日定價檢查支援 Google AI Studio 的 HTML 費率表，以及 [Antigravity](https://antigravity.google/docs/models/) 省略版本號的 Gemini 模型名稱。AI Studio 未列出 Argon 費率時，仍檢查價格表是否收錄 Argon 和對應的 Orchestrator。
+
+### 資料影響
+
+- 更新後重新查詢報表，先前因缺少價格規則而以零元計算的回合會納入預估費用。既有 Token 用量不變，無須重新匯入、遷移資料庫或調整環境變數。
 
 ## [1.11.1] - 2026-12-16
 
@@ -1355,7 +1361,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.1...HEAD
+[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.2...HEAD
+[1.11.2]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.1...v1.11.2
 [1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.9.0...v1.10.0
