@@ -43,7 +43,9 @@ export function isBaseRow(name) {
 }
 
 export function normalizeName(name) {
-  return name.toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim();
+  // Google 的顯示名稱省略了 4，API ID 和既有 CSV 仍帶有版本號。
+  return name.toLowerCase().replace(/[^a-z0-9.]+/g, ' ').trim()
+    .replace(/^gemini (neon|carbon|hydrogen|argon)$/, 'gemini 4 $1');
 }
 
 // CSV 的推理強度／Thinking 後綴與官方基礎模型共用同一組價格。
@@ -137,7 +139,7 @@ export function parseTableProvider(md, heading) {
   return entries;
 }
 
-// Google 定價頁以「## 模型名稱 → {% tab title="Standard" %} / {% table %}」（或舊版「### Standard」Markdown 表格）呈現，價格在 Paid Tier 欄。
+// Google 定價文件先後使用 Markdown、Markdoc 與 HTML 表格，只讀 Standard 的 Paid Tier。
 export function parseGeminiProvider(md) {
   const entries = new Map();
   const lines = md.split(/\r?\n/);
@@ -165,18 +167,38 @@ export function parseGeminiProvider(md) {
     }
     row = {};
   };
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
     const h2 = line.match(/^##\s+(.+)$/);
     if (h2) {
       flush();
       model = h2[1]
-        .replace(/\{%[^%]*%\}/g, '')
+        .replace(/\{%[^%]*%\}|\{#[^}]*\}/g, '')
         .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
         .replace(/[^\x20-\x7E]/g, '')
         .trim();
       inStandard = false;
       inMarkdocTable = false;
+      continue;
+    }
+    // 新版文件的 Standard 是獨立一行，緊接一張表。只讀到該表結尾，
+    // 避免把後面 Batch、Flex 或 Priority 的費率當成標準價。
+    if (trimmed === 'Standard') {
+      let start = i + 1;
+      while (start < lines.length && !lines[start].trim()) start++;
+      if (!/^\s*<table\b/i.test(lines[start])) continue;
+      i = start;
+      while (i < lines.length && !/<\/table>/i.test(lines[i])) i++;
+      const table = lines.slice(start, i + 1).join('\n');
+      if (i === lines.length || table.match(/<table\b/gi).length !== 1) {
+        throw new Error(`「${model}」的 Standard 定價表不完整`);
+      }
+      for (const [, tr] of table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+        const columns = [...tr.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)];
+        if (columns.length >= 2) applyRow(columns[0][1].trim(), columns.at(-1)[1]);
+      }
+      flush();
       continue;
     }
     const h3 = line.match(/^###\s+(.+)$/);
@@ -229,7 +251,7 @@ export function parseGeminiProvider(md) {
 }
 
 function cleanAntigravityCell(cell) {
-  return stripMarkup(cell || '')
+  return stripMarkup((cell || '').replace(/!\[[^\]]*\]\([^)]*\)/g, ''))
     .replace(/\\?\*+/g, '')
     .replace(/[^\x20-\x7E]/g, '')
     .replace(/\s+/g, ' ')
@@ -261,8 +283,8 @@ function addRoleTablePlanners(orchLines, antigravityModels, orchestratorPlanners
     const cells = splitRow(line);
     if (!/orchestrator model|planner/i.test(cleanAntigravityCell(cells[cols.role]))) continue;
     for (const part of (cells[cols.supported] || '').split(',')) {
-      const planner = cleanAntigravityCell(part).replace(/\s*\([^)]*\)\s*$/, '').trim();
-      const codename = planner.match(/^gemini\s+[\d.]+\s+(.+)$/i)?.[1];
+      const planner = cleanAntigravityCell(part).replace(/\s*_?\([^)]*\)_?$/, '').trim();
+      const codename = planner.match(/^gemini\s+(?:[\d.]+\s+)?(.+)$/i)?.[1];
       if (!codename) continue;
       const optionName = `Orchestrator (${codename})`;
       const optionKey = csvKey(optionName);
@@ -369,7 +391,7 @@ export function parseAntigravityProvider(modelsMd, pricingMd, options = {}) {
       );
     }
     const price = resolveGeminiPrice(key);
-    if (isOrchestrator && (!price?.input || !price?.output)) {
+    if (isOrchestrator && !unpriced.has(plannerKey) && (!price?.input || !price?.output)) {
       throw new Error(
         `解析不到 Antigravity Orchestrator「${name}」（Planner: ${plannerKey}）的官方價格，定價頁面格式可能已變更`,
       );

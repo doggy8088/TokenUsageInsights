@@ -1284,6 +1284,47 @@ mod tests {
     }
 
     #[test]
+    fn gemini_helium_neon_and_ollama_ergo_use_packaged_pricing() {
+        let rules = PreparedPricingRules::from_rules(load_pricing_rules());
+        // 分開驗證三種單價，避免輸入、快取讀取或輸出欄位互換時總額仍相同。
+        let rates = |model: &str| {
+            let cost = |input, output, cache_read| {
+                rules
+                    .calculate_usage_cost(Some(model), input, output, cache_read, 0, 0)
+                    .unwrap()
+            };
+            [
+                cost(1_000_000, 0, 0),
+                cost(0, 0, 1_000_000),
+                cost(0, 1_000_000, 0),
+            ]
+        };
+
+        for model in [
+            "gemini-helium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "Gemini Helium (High)",
+            "Gemini Helium (Extra)",
+        ] {
+            assert_eq!(rates(model), [1.50, 0.075, 7.50], "{model}");
+        }
+        for model in [
+            "Gemini Neon",
+            "Gemini Neon (High)",
+            "Gemini Neon (XHigh)",
+            "Gemini 4 Neon (High)",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ] {
+            assert_eq!(rates(model), [3.00, 0.15, 15.00], "{model}");
+        }
+        for model in ["ergo", "ergo:cloud"] {
+            assert_eq!(rates(model), [1.10, 0.033, 3.30], "{model}");
+        }
+    }
+
+    #[test]
     fn gemini_4_hydrogen_thinking_levels_use_packaged_pricing() {
         let rules = load_pricing_rules();
 

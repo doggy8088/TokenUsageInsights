@@ -79,6 +79,7 @@
       "pricingSourceUrl": "https://aistudio.google.com/docs/pricing.md",
       "parser": "antigravity",
       "unpricedModels": [
+        "Gemini 4 Argon",
         "Gemini 3.7 Flash"
       ],
       "ignoreModels": []

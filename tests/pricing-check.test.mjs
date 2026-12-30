@@ -179,6 +179,56 @@ test('parseGeminiProvider 支援 Markdoc tabs/table 與跨行促銷價', () => {
   assert.equal(carbon.cached.after, 0.2);
 });
 
+test('Gemini 新版文件只讀 Standard 的 HTML 表格，移除標題錨點並保留跨行價格', () => {
+  const entries = parseGeminiProvider(`## Gemini Helium {#gemini-helium}
+
+Standard
+
+<table>
+<tr><th>Input price</th><th>Free</th><th>$1.50</th></tr>
+<tr><td>Output price (including thinking tokens)</td><td>Free</td><td>$7.50</td></tr>
+<tr><td>Context caching price</td><td>Free</td><td>
+$0.075
+Implicit caching only.
+</td></tr>
+</table>
+
+Batch
+
+<table>
+<tr><td>Input price</td><td>-</td><td>$0.75</td></tr>
+<tr><td>Output price</td><td>-</td><td>$3.75</td></tr>
+</table>
+
+## Gemini 3.8 Flash {#gemini-3.8-flash}
+
+Standard
+
+<table>
+<tr><th>Input price</th><th>Free</th><th>$0.75 through December 31, 2026.
+$1.50 starting January 1, 2027.</th></tr>
+<tr><td>Output price</td><td>Free</td><td>$7.50</td></tr>
+</table>`);
+  const helium = entries.get('gemini helium');
+  assert.equal(helium.name, 'Gemini Helium');
+  assert.equal(helium.input.now, 1.5);
+  assert.equal(helium.cached.now, 0.075);
+  assert.equal(helium.output.now, 7.5);
+  assert.equal(entries.get('gemini 3.8 flash').input.after, 1.5);
+});
+
+test('Gemini 的 Standard 表格不完整時不採用下一張表的價格', () => {
+  const md = `## Gemini Helium {#gemini-helium}
+Standard
+<table>
+<tr><th>Input price</th><th>Free</th><th>$1.50</th></tr>
+Batch
+<table>
+<tr><td>Output price</td><td>-</td><td>$3.75</td></tr>
+</table>`;
+  assert.throws(() => parseGeminiProvider(md), /Gemini Helium.*Standard/);
+});
+
 test('officialKey 正確剝除巢狀括號備註', async () => {
   const { officialKey } = await import('../scripts/pricing-check.mjs');
   assert.equal(
@@ -448,6 +498,41 @@ Orchestrator (Carbon),Google AI,1M Tokens,4.00,0.20,20.00,N/A
   const result = compareProvider(csv, entries, [], { priceDeployments: ['Google AI'] });
   assert.deepEqual(result.missing, ['Orchestrator (Argon)']);
   assert.deepEqual(result.mismatches, []);
+});
+
+test('Antigravity 省略版本號時仍核對 Neon 新舊名稱、思考層級及 Orchestrator', () => {
+  const models = `## Reasoning model
+| Model | Plan |
+| --- | --- |
+| ![](/icon.png)[Gemini Neon](/neon) | Pro |
+| Gemini Argon | Enterprise |
+| Orchestrator | Pro |
+
+## Orchestrator
+| Role | Responsibilities | Supported models |
+| --- | --- | --- |
+| **Orchestrator Model** (planner) | Plans | [**Gemini Neon**](#gemini-neon) (default), **Gemini Argon** _(Enterprise only)_ |
+`;
+  const prices = `## Gemini Neon {#gemini-4-neon}
+### Standard
+| | Free | Paid |
+| --- | --- | --- |
+| Input price | - | $3.00 |
+| Context caching price | - | $0.15 |
+| Output price | - | $15.00 |
+`;
+  const entries = parseAntigravityProvider(models, prices, { unpricedModels: ['Gemini 4 Argon'] });
+  const csv = parseCsv(`h,h,h,h,h,h,h
+Gemini 4 Neon,Google AI,1M Tokens,3.00,0.15,15.00,N/A
+Gemini Neon (High),Google AI,1M Tokens,3.00,0.10,15.00,N/A
+Orchestrator (Neon),Google AI,1M Tokens,3.00,0.15,15.00,N/A
+`);
+  const result = compareProvider(csv, entries);
+  assert.equal(entries.get('orchestrator neon').input.now, 3);
+  assert.equal(entries.get(csvKey('Gemini 4 Neon')).name, 'Gemini Neon');
+  assert.deepEqual(result.missing, ['Gemini Argon', 'Orchestrator (Argon)']);
+  assert.deepEqual(result.mismatches.map(m => m.model), ['Gemini Neon (High)']);
+  assert.notEqual(csvKey('Gemini 5 Neon'), csvKey('Gemini Neon'));
 });
 
 test('parseAntigravityProvider 對未列於 unpricedModels 的一般 Google AI 模型缺價時拋錯', () => {

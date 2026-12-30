@@ -7948,6 +7948,12 @@ function renderPricingModalTable() {
     return;
   }
 
+  // 單價可能小於一美分，保留費率精度，報表總額仍以美分顯示。
+  const unitPrice = new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 20,
+  });
   pricingRules.forEach(r => {
     const tr = document.createElement('tr');
     tr.style.cursor = 'default';
@@ -7955,9 +7961,9 @@ function renderPricingModalTable() {
       <td style="font-weight: 600;"><span class="badge highlight">${escapeHtml(r.model_name)}</span></td>
       <td>${escapeHtml(r.deployment_type)}</td>
       <td>${escapeHtml(r.unit)}</td>
-      <td style="color: var(--accent-cyan); font-weight: 600;">$${r.input_price.toFixed(2)}</td>
-      <td style="color: #34d399; font-weight: 600;">$${r.cache_input_price.toFixed(2)}</td>
-      <td style="color: #aeb9c8; font-weight: 600;">$${r.output_price.toFixed(2)}</td>
+      <td style="color: var(--accent-cyan); font-weight: 600;">${unitPrice.format(r.input_price)}</td>
+      <td style="color: #34d399; font-weight: 600;">${unitPrice.format(r.cache_input_price)}</td>
+      <td style="color: #aeb9c8; font-weight: 600;">${unitPrice.format(r.output_price)}</td>
       <td style="color: var(--text-secondary);">${escapeHtml(r.batch_api_price)}</td>
     `;
     tbody.appendChild(tr);
