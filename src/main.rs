@@ -17,6 +17,7 @@ mod antigravity_metadata;
 mod blob_export;
 mod browser;
 mod cli;
+mod codex_rollout;
 mod config;
 mod copilot;
 mod db;

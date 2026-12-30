@@ -144,11 +144,11 @@ async fn startup_and_manual_sync_reload_extra_homes_without_losing_defaults() {
     let later = root.join("cloud/desktop");
     let rollout = "rollout-2026-09-11T10-00-00-local.jsonl";
     codex_session(&primary.join("codex/sessions").join(rollout), "local", 100);
-    codex_session(
-        &remote.join("codex/archived_sessions/rollout-2026-09-11T10-00-00-remote.jsonl"),
-        "remote",
-        200,
-    );
+    let archived = remote.join("codex/archived_sessions/rollout-2026-09-11T10-00-00-remote.jsonl");
+    codex_session(&archived, "remote", 200);
+    let compressed = zstd::encode_all(fs::File::open(&archived).unwrap(), 1).unwrap();
+    fs::write(archived.with_extension("jsonl.zst"), compressed).unwrap();
+    fs::remove_file(&archived).unwrap();
     hook_session(&primary.join("copilot"), "copilot-a");
     hook_session(&remote.join("copilot"), "copilot-b");
     pi_session(&primary.join("pi"), "pi-a", 100);
@@ -300,6 +300,35 @@ async fn startup_and_manual_sync_reload_extra_homes_without_losing_defaults() {
             response.text().await.unwrap()
         );
     }
+
+    let search = client
+        .get(format!("{}/api/codex/search?q=extra", server.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(search["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["session_id"] == "remote"));
+    let details = client
+        .get(format!("{}/api/codex/session/remote", server.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(details["timeline"]
+        .to_string()
+        .contains("Test extra sources"));
 
     let setup = client
         .get(format!("{}/api/claude/setup-info", server.url))
