@@ -746,6 +746,63 @@ mod tests {
     }
 
     #[test]
+    fn claude_5_6_variants_use_packaged_pricing_and_cache_multipliers() {
+        let rules = PreparedPricingRules::from_rules(load_pricing_rules());
+
+        // 跨過 200k 仍採同一費率。分別計入快取讀取、5 分鐘及 1 小時寫入。
+        for (models, input, cached, output) in [
+            (
+                [
+                    "Claude Opus 5.6",
+                    "claude-opus-5-6",
+                    "claude-opus-5-6-1m · high",
+                    "opus-5-6",
+                ],
+                4.00,
+                0.20,
+                20.00,
+            ),
+            (
+                [
+                    "Claude Opus 5.6-fast",
+                    "claude-opus-5-6-fast",
+                    "claude-opus-5-6-fast · high",
+                    "opus-5-6-fast",
+                ],
+                8.00,
+                0.40,
+                40.00,
+            ),
+            (
+                [
+                    "Claude Sonnet 5.6",
+                    "claude-sonnet-5-6",
+                    "claude-sonnet-5-6-1m · high",
+                    "sonnet-5-6",
+                ],
+                2.00,
+                0.10,
+                10.00,
+            ),
+        ] {
+            let expected = 0.1 * input
+                + 0.3 * cached
+                + 0.02 * input * 1.25
+                + 0.01 * input * 2.0
+                + 0.005 * output;
+            for model in models {
+                let cost = rules
+                    .calculate_cost(model, 100_000, 5_000, 300_000, 20_000, 10_000)
+                    .unwrap();
+                assert!(
+                    (cost - expected).abs() < 1e-9,
+                    "{model}: {cost} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn claude_opus_5_5_variants_use_packaged_pricing() {
         let rules = load_pricing_rules();
 
@@ -1143,50 +1200,49 @@ mod tests {
     }
 
     #[test]
-    fn gpt_daybreak_blue_uses_packaged_pricing() {
-        let rules = load_pricing_rules();
-
-        // Identical to gpt-5.6-sol: input 4.00, cache_read 0.40, output 20.00
+    fn gpt_5_6_sol_and_aliases_apply_the_full_request_rate_above_272k() {
+        let rules = PreparedPricingRules::from_rules(load_pricing_rules());
         for model_name in [
+            "gpt-5.6-sol",
+            "GPT-5.6 Sol",
+            "gpt-5.6-sol · high",
+            "gpt-5.6",
+            "gpt-5.6 · high",
             "gpt-daybreak-blue-latest",
             "gpt-daybreak-blue",
             "GPT-Daybreak-Blue-Latest",
             "GPT-Daybreak-Blue",
         ] {
-            let cost = calculate_usage_cost(
-                &rules,
-                Some(model_name),
-                1_000_000,
-                1_000_000,
-                1_000_000,
-                0,
-                0,
-            )
-            .unwrap();
-
-            // 4.00 + 0.40 + 20.00 = 24.40
-            assert!(
-                (cost - 24.4).abs() < 1e-9,
-                "unexpected cost for {model_name}: {cost}"
-            );
+            // 只多讀一個快取 Token 就跨過門檻，輸出不影響上下文長度。
+            for (cached, expected) in [
+                (72_000, 0.2 * 5.00 + 0.072 * 0.50 + 0.004 * 30.00),
+                (72_001, 0.2 * 10.00 + 0.072_001 * 1.00 + 0.004 * 45.00),
+            ] {
+                let cost = rules
+                    .calculate_cost(model_name, 200_000, 4_000, cached, 0, 0)
+                    .unwrap();
+                assert!(
+                    (cost - expected).abs() < 1e-9,
+                    "{model_name}, cached={cached}: {cost} != {expected}"
+                );
+            }
         }
 
-        // Regression test for session 01a06d15-a222-7bc2-9c0b-19ec24de2c80 turn 6
-        // input: 227, output: 180, cache_read: 42,886
-        let turn_6_cost = calculate_usage_cost(
-            &rules,
-            Some("gpt-daybreak-blue-latest"),
-            227,
-            180,
-            42_886,
-            0,
-            0,
-        )
-        .expect("gpt-daybreak-blue-latest turn 6 cost should calculate successfully");
-        let expected_turn_6 = (227.0 / 1_000_000.0) * 4.00
-            + (42_886.0 / 1_000_000.0) * 0.40
-            + (180.0 / 1_000_000.0) * 20.00;
-        assert!((turn_6_cost - expected_turn_6).abs() < 1e-9);
+        let daybreak = rules
+            .calculate_cost("gpt-daybreak-blue-latest", 227, 180, 42_886, 0, 0)
+            .unwrap();
+        assert!((daybreak - 0.027_978).abs() < 1e-9);
+
+        // 其他 5.6 系列模型仍使用各自的價格。
+        for (model, expected) in [("gpt-5.6-terra · high", 0.26), ("gpt-5.6-luna", 0.026)] {
+            let cost = rules
+                .calculate_cost(model, 100_000, 5_000, 0, 0, 0)
+                .unwrap();
+            assert!(
+                (cost - expected).abs() < 1e-9,
+                "{model}: {cost} != {expected}"
+            );
+        }
     }
 
     #[test]

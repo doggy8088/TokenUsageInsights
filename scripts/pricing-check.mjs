@@ -481,9 +481,9 @@ export function parseTieredTable(md, heading) {
   return entries;
 }
 
-// 將官方文件中的「272K」或「272,000」換算為 CSV 使用的千 token 門檻。
+// 支援「above 272,000」及「>272K」等嚴格大於門檻，避免把 HTML 標籤結尾當成比較符號。
 export function parseContextThresholdK(modelMd) {
-  const match = (modelMd || '').match(/(?:more than|above)\s+(\d[\d,]*)\s*(K)?\s+input tokens/i);
+  const match = (modelMd || '').match(/(?:\b(?:more than|above)\s+|(?:^|\s)>\s*)(\d[\d,]*)\s*(K)?\s+input tokens\b/i);
   if (!match) return null;
   const amount = Number(match[1].replace(/,/g, ''));
   const thresholdK = match[2] ? amount : amount / 1000;

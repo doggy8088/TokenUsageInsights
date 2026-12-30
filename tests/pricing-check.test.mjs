@@ -637,6 +637,15 @@ test('parseTieredTable 讀取短／長上下文欄位並略過舊格式列', () 
   assert.equal(parseTieredTable(openaiTieredMd, '### Batch pricing data').get('gpt-6.2-astra').long.output, 30);
 });
 
+test('GPT-5.6 Sol 文件以大於符號標示長上下文門檻，不能把等於或小於當成超過', () => {
+  assert.equal(parseContextThresholdK('- Prompts with >272K input tokens are priced at 2x input and 1.5x output.'), 272);
+  assert.equal(parseContextThresholdK('Prompts with > 272,000 input tokens'), 272);
+  assert.equal(parseContextThresholdK('Prompts with >=272K input tokens'), null);
+  assert.equal(parseContextThresholdK('Prompts with <272K input tokens'), null);
+  assert.equal(parseContextThresholdK('Prompts with >272K output tokens'), null);
+  assert.equal(parseContextThresholdK('<strong>272K input tokens</strong>'), null);
+});
+
 test('parseContextThresholdK、formatPrice 與 openaiDisplayName', () => {
   assert.equal(parseContextThresholdK('- For requests with more than 272K input tokens, input and cache rates double'), 272);
   assert.equal(parseContextThresholdK('- Above 272,000 input tokens, long-context rates apply to the entire request.'), 272);
