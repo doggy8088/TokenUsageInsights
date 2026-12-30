@@ -435,6 +435,8 @@ async fn startup_and_manual_sync_reload_extra_homes_without_losing_defaults() {
         "no_events_yet"
     );
 
+    check_codex_segments(&client, &server, &primary, &remote).await;
+
     // Invalid configuration must surface through Sync Now and preserve existing data.
     fs::write(&config_path, "additional_sources: {codex: 'not-a-list'}\n").unwrap();
     let response = client
@@ -448,4 +450,112 @@ async fn startup_and_manual_sync_reload_extra_homes_without_losing_defaults() {
     );
     assert!(response.text().await.unwrap().contains("config.yaml"));
     assert_eq!(records(&client, &server, "codex").await.len(), 3);
+}
+
+async fn check_codex_segments(
+    client: &reqwest::Client,
+    server: &TestServer,
+    primary: &Path,
+    remote: &Path,
+) {
+    let get = |path: &str| {
+        let request = client.get(format!("{}/api/codex/{path}", server.url));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let segment = |hour: u32, text: &str, input: u64| {
+        let ts = format!("2026-09-12T{hour:02}:00:00Z");
+        [
+            json!({"timestamp":ts,"type":"session_meta","payload":{"id":"split","source":"cli"}}),
+            json!({"timestamp":ts,"type":"event_msg","payload":{"type":"user_message","message":text}}),
+            json!({"timestamp":ts,"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}),
+            json!({"timestamp":ts,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":10}}}}),
+        ].into_iter().map(|event| format!("{event}\n")).collect::<String>()
+    };
+    let later = primary.join("codex/sessions/rollout-2026-09-12T11-00-00-split_b.jsonl");
+    let earlier =
+        remote.join("codex/archived_sessions/rollout-2026-09-12T10-00-00-split.jsonl.zst");
+    fs::write(&later, segment(11, "secondneedle", 200)).unwrap();
+    get("sync").await;
+    assert_eq!(get("search?q=secondneedle").await["total_matches"], 1);
+    let packed = zstd::encode_all(segment(10, "firstneedle", 100).as_bytes(), 1).unwrap();
+    fs::write(&earlier, &packed).unwrap();
+    get("sync").await;
+
+    let daily = get("usage/2026-09-12").await;
+    assert_eq!(daily["sessions"][0]["max_turn_no"], 2);
+    let period = get("model-sessions?period=2026-09&model=GPT-5.3-Codex").await;
+    let split = period["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == "split")
+        .unwrap();
+    assert_eq!(split["max_turn_no"], 2);
+    let export = get("usage/2026-09-12/export").await;
+    assert_eq!(export["records"].as_array().unwrap().len(), 2);
+    assert!(export["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["turn_no"] == 1));
+
+    for second in ["secondneedle", "updatedneedle"] {
+        if second == "updatedneedle" {
+            fs::write(&later, segment(11, second, 200)).unwrap();
+            get("sync").await;
+            assert_eq!(get("search?q=secondneedle").await["total_matches"], 0);
+        }
+        let details = get("session/split").await;
+        assert_eq!(details["metadata"]["total_tokens"], 320);
+        let timeline = details["timeline"].as_array().unwrap();
+        let replies: Vec<_> = timeline
+            .iter()
+            .filter(|item| item["event_type"] == "AssistantReply")
+            .collect();
+        assert_eq!(replies.len(), 2);
+        for (index, term) in ["firstneedle", second].into_iter().enumerate() {
+            let result = get(&format!("search?q={term}")).await;
+            assert_eq!(result["total_matches"], 1);
+            let hit = &result["results"][0];
+            let position = hit["item_index"].as_u64().unwrap() as usize;
+            assert_eq!(timeline[position]["event_data"]["prompt"], term);
+            assert_eq!(hit["turn_no"], index + 1);
+            assert_eq!(replies[index]["event_data"]["turn_no"], index + 1);
+            assert_eq!(
+                replies[index]["event_data"]["total_tokens"],
+                110 + index * 100
+            );
+            let daily = get(&format!("usage/2026-09-12/session-search?q={term}")).await;
+            assert_eq!(daily["matches"][0]["session_id"], "split");
+        }
+    }
+    // A failed read of one segment must not replace the complete search index.
+    fs::write(&earlier, &packed[..packed.len() - 1]).unwrap();
+    get("sync").await;
+    let unavailable = client
+        .get(format!("{}/api/codex/session/split", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap()["reason"],
+        "content_unavailable"
+    );
+    for term in ["firstneedle", "updatedneedle"] {
+        assert_eq!(get(&format!("search?q={term}")).await["total_matches"], 1);
+    }
+    fs::write(&earlier, &packed).unwrap();
+    get("sync").await;
+    assert_eq!(get("session/split").await["metadata"]["total_tokens"], 320);
 }

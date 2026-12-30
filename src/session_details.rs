@@ -5,7 +5,7 @@ use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
 use crate::{
     db::{self, TokenStats},
     session_files::{
-        resolve_session_file_path, SessionFileError, SessionFileReason,
+        resolve_session_files, SessionFile, SessionFileError, SessionFileReason,
         SessionFileResolutionContext,
     },
     timeline::{
@@ -17,8 +17,9 @@ use crate::{
 };
 
 type TimelineMetadata = HashMap<String, serde_json::Value>;
-type SessionTimelineResult = Result<(Vec<TimelineItem>, TimelineMetadata), (StatusCode, String)>;
+type SessionTimelineResult = Result<(Vec<TimelineItem>, TimelineMetadata), SessionDetailsError>;
 
+#[derive(Debug)]
 pub(crate) struct SessionDetailsError {
     pub status: StatusCode,
     pub payload: serde_json::Value,
@@ -56,10 +57,10 @@ impl From<SessionFileError> for SessionDetailsError {
     }
 }
 
-pub(crate) fn parse_session_timeline_file(
+pub(crate) fn parse_session_timeline_files(
     assistant: &str,
     source_kind: &str,
-    filepath: &Path,
+    files: &[SessionFile],
     db_entries: &HashMap<u32, (TokenStats, String)>,
     copilot_turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
     copilot_agent_filter: Option<&str>,
@@ -67,10 +68,47 @@ pub(crate) fn parse_session_timeline_file(
 ) -> SessionTimelineResult {
     let mut timeline = Vec::new();
     let mut metadata = HashMap::new();
+    let Some(first) = files.first() else {
+        return Err(SessionDetailsError::new(
+            StatusCode::NOT_FOUND,
+            "找不到會話日誌檔案。",
+        ));
+    };
+    let filepath = &first.path;
+
+    if assistant == "codex" {
+        for file in files {
+            let input = File::open(&file.path).map_err(|error| {
+                SessionDetailsError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("開啟 Codex 紀錄失敗: {error}"),
+                )
+            })?;
+            crate::codex_rollout::reader(&file.path, BufReader::new(input))
+                .and_then(|reader| {
+                    parse_codex_timeline(
+                        reader,
+                        file.turn_offset,
+                        file.last_turn,
+                        db_entries,
+                        &mut timeline,
+                        &mut metadata,
+                    )
+                })
+                .map_err(|error| {
+                    SessionDetailsError::with_reason(
+                        StatusCode::NOT_FOUND,
+                        format!("無法還原完整的 Codex 時間軸: {error}"),
+                        SessionFileReason::ContentUnavailable,
+                    )
+                })?;
+        }
+        return Ok((timeline, metadata));
+    }
 
     if source_kind == crate::vscode::SOURCE_KIND {
         let session = crate::vscode::read_session_file(filepath)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+            .map_err(|error| SessionDetailsError::new(StatusCode::BAD_REQUEST, error))?;
         parse_vscode_timeline(&session, db_entries, &mut timeline, &mut metadata);
         return Ok((timeline, metadata));
     }
@@ -80,9 +118,9 @@ pub(crate) fn parse_session_timeline_file(
         // whole session directory is needed rather than the single transcript
         // path recorded in the DB.
         let Some(session_dir) = filepath.parent() else {
-            return Err((
+            return Err(SessionDetailsError::new(
                 StatusCode::BAD_REQUEST,
-                "無法解析 MiniMax Code session 目錄。".to_string(),
+                "無法解析 MiniMax Code session 目錄。",
             ));
         };
         parse_mcode_timeline(session_dir, db_entries, &mut timeline, &mut metadata);
@@ -90,7 +128,7 @@ pub(crate) fn parse_session_timeline_file(
     }
 
     let file = File::open(filepath).map_err(|error| {
-        (
+        SessionDetailsError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("開啟日誌檔案失敗: {error}"),
         )
@@ -113,29 +151,18 @@ pub(crate) fn parse_session_timeline_file(
             copilot_agent_filter,
             copilot_session_model,
         ),
-        "codex" => crate::codex_rollout::reader(filepath, reader)
-            .and_then(|reader| {
-                parse_codex_timeline(
-                    reader,
-                    crate::codex_rollout::is_compressed(filepath),
-                    db_entries,
-                    &mut timeline,
-                    &mut metadata,
-                )
-            })
-            .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("讀取 Codex 紀錄失敗: {error}"),
-                )
-            })?,
         "claude" => parse_claude_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "cursor" => parse_cursor_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "grok" => parse_grok_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "pi" => parse_pi_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "omp" => parse_omp_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "muse" => parse_muse_timeline(reader, db_entries, &mut timeline, &mut metadata),
-        _ => return Err((StatusCode::BAD_REQUEST, "不支援的助理類型".to_string())),
+        _ => {
+            return Err(SessionDetailsError::new(
+                StatusCode::BAD_REQUEST,
+                "不支援的助理類型",
+            ))
+        }
     }
 
     Ok((timeline, metadata))
@@ -366,10 +393,13 @@ pub(crate) fn load_session_details(
         None
     };
 
-    let filepath = resolve_session_file_path(
+    let session_data = lookup
+        .load_data_in_parent_scope(&conn, &session_id, parent_scope)
+        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let files = resolve_session_files(
         &lookup.assistant_type,
         &session_id,
-        lookup.transcript_path.as_deref(),
+        &session_data.transcripts,
         &lookup.source_kind,
         SessionFileResolutionContext {
             copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -377,7 +407,7 @@ pub(crate) fn load_session_details(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if !filepath.exists() {
+    if files.iter().any(|file| !file.path.exists()) {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -407,9 +437,6 @@ pub(crate) fn load_session_details(
         ));
     }
 
-    let session_data = lookup
-        .load_data_in_parent_scope(&conn, &session_id, parent_scope)
-        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let session_cwd = session_data.cwd;
     let session_model = session_data.model;
     let db_entries = session_data.turn_stats;
@@ -418,16 +445,15 @@ pub(crate) fn load_session_details(
         && matches!(lookup.source_kind.as_str(), "copilot-app" | "copilot-cli"))
     .then_some(lookup.agent_nickname.as_deref())
     .flatten();
-    let (timeline, mut metadata) = parse_session_timeline_file(
+    let (timeline, mut metadata) = parse_session_timeline_files(
         &lookup.assistant_type,
         &lookup.source_kind,
-        &filepath,
+        &files,
         &db_entries,
         Some(&session_data.turn_call_checkpoints),
         agent_filter,
         session_model.as_deref(),
-    )
-    .map_err(|(status, error)| SessionDetailsError::new(status, error))?;
+    )?;
 
     if agent_filter.is_some()
         && !timeline.iter().any(|item| match item {
@@ -605,8 +631,10 @@ mod tests {
         );
         let mut timeline = Vec::new();
         parse_codex_timeline(
-            transcript.as_bytes(),
-            false,
+            crate::codex_rollout::reader(Path::new("rollout-test.jsonl"), transcript.as_bytes())
+                .unwrap(),
+            0,
+            0,
             &HashMap::new(),
             &mut timeline,
             &mut HashMap::new(),
@@ -760,7 +788,7 @@ mod tests {
         let _ = fs::remove_dir_all(tmp);
     }
 
-    /// Regression: `parse_session_timeline_file` must thread the DB-sourced
+    /// Regression: `parse_session_timeline_files` must thread the DB-sourced
     /// child session model into the Copilot timeline parser so a subagent
     /// drawer shows the child model, not the shared parent
     /// `session.start.selectedModel`. Covers both `copilot-app` and
@@ -829,10 +857,14 @@ mod tests {
 
         let resolved = resolve_copilot_cli_subagent_events_path(&tmp, parent).unwrap();
         let db_entries: HashMap<u32, (crate::db::TokenStats, String)> = HashMap::new();
-        let (timeline, metadata) = parse_session_timeline_file(
+        let (timeline, metadata) = parse_session_timeline_files(
             "copilot",
             "copilot-cli",
-            &resolved,
+            &[SessionFile {
+                path: resolved,
+                turn_offset: 0,
+                last_turn: 0,
+            }],
             &db_entries,
             None,
             Some(agent),

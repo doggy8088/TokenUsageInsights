@@ -173,9 +173,8 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     filepath: &Path,
 ) -> Result<CodexSessionParse, String> {
     let file = File::open(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
-    let reader = crate::codex_rollout::reader(filepath, BufReader::new(file))
+    let mut reader = crate::codex_rollout::reader(filepath, BufReader::new(file))
         .map_err(|e| format!("無法開啟 Codex 紀錄: {e}"))?;
-    let compressed = crate::codex_rollout::is_compressed(filepath);
     let fallback_session_id = filepath
         .file_name()
         .and_then(|name| name.to_str())
@@ -199,43 +198,15 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     let mut session_identity_locked = false;
     let mut completed_task_duration_ms: Option<u64> = None;
     let mut turn_and_token_events = Vec::new();
-    let mut malformed_lines = 0usize;
 
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(line) => line,
-            // A decoder can report an error after emitting valid turns. Do
-            // not replace previously stored usage with a partial archive.
-            Err(error) if compressed => return Err(format!("Codex 紀錄解壓縮失敗: {error}")),
-            Err(_) => {
-                malformed_lines += 1;
-                continue;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-
+    loop {
         let name_selection_done = session_name_selector.is_complete()
             && (subagent_path.is_none() || subagent_task_name.is_some());
-        if name_selection_done
-            && !line.contains("token_count")
-            && !line.contains("turn_context")
-            && !line.contains("session_meta")
-            && !line.contains("task_complete")
-        {
-            if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
-                malformed_lines += 1;
-            }
-            continue;
-        }
-
-        let event = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(event) => event,
-            Err(_) => {
-                malformed_lines += 1;
-                continue;
-            }
+        let Some(event) = reader
+            .next_event(name_selection_done)
+            .map_err(|error| format!("讀取 Codex 紀錄失敗: {error}"))?
+        else {
+            break;
         };
 
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -374,11 +345,6 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
         }
     }
 
-    if compressed && malformed_lines != 0 {
-        return Err(format!(
-            "Codex 壓縮紀錄包含 {malformed_lines} 行無效的 JSONL"
-        ));
-    }
     let session_name = subagent_task_name.or_else(|| session_name_selector.into_name());
 
     // Self-parent detection compares the trimmed forms too (PRRT_kwDOTOgsec6yUXNe):
@@ -478,7 +444,7 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
 
     Ok(CodexSessionParse {
         entries: results,
-        malformed_lines,
+        malformed_lines: reader.malformed_lines,
     })
 }
 #[cfg(test)]
@@ -861,6 +827,22 @@ mod tests {
         assert_eq!(second.output, 5);
         assert_eq!(second.reasoning, Some(3));
         assert_eq!(second.total, 55);
+    }
+
+    #[test]
+    fn codex_zstd_validates_skipped_events_after_the_session_name_is_known() {
+        let path = temp_jsonl_path("codex-invalid-unicode").with_extension("jsonl.zst");
+        let data = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"prompt"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"reply"}}"#,
+            "\n",
+            r#"{"note":"\uD800"}"#,
+            "\n"
+        );
+        fs::write(&path, zstd::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
+        assert!(parse_codex_session_file_with_diagnostics(&path).is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

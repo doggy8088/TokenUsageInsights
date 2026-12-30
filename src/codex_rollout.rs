@@ -1,5 +1,4 @@
 //! File naming and streaming I/O shared by Codex usage, timeline and search.
-use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
@@ -24,12 +23,77 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
             .is_some()
 }
 
-pub(crate) fn reader(path: &Path, input: BufReader<File>) -> io::Result<Box<dyn BufRead>> {
-    if !is_compressed(path) {
-        return Ok(Box::new(input));
+/// Live JSONL can end mid-write. Archives must decode and parse in full before
+/// either usage or the search index can replace a previous snapshot.
+pub(crate) struct Reader {
+    lines: io::Lines<Box<dyn BufRead>>,
+    compressed: bool,
+    pub(crate) malformed_lines: usize,
+}
+
+pub(crate) fn reader(path: &Path, input: impl BufRead + 'static) -> io::Result<Reader> {
+    let compressed = is_compressed(path);
+    let stream: Box<dyn BufRead> = if compressed {
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
+        // Bound the history window requested by the frame header to 128 MiB.
+        decoder.window_log_max(27)?;
+        Box::new(BufReader::new(decoder))
+    } else {
+        Box::new(input)
+    };
+    Ok(Reader {
+        lines: stream.lines(),
+        compressed,
+        malformed_lines: 0,
+    })
+}
+
+impl Reader {
+    pub(crate) fn check_turn_coverage(&self, actual: u32, expected: u32) -> io::Result<()> {
+        if self.compressed && actual < expected {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("壓縮紀錄只包含 {actual} 個回合，少於已同步的 {expected} 個回合"),
+            ));
+        }
+        Ok(())
     }
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
-    // Bound the history window requested by the frame header to 128 MiB.
-    decoder.window_log_max(27)?;
-    Ok(Box::new(BufReader::new(decoder)))
+
+    pub(crate) fn next_event(&mut self, usage_only: bool) -> io::Result<Option<serde_json::Value>> {
+        for line in self.lines.by_ref() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) if self.compressed => return Err(error),
+                Err(_) => {
+                    self.malformed_lines += 1;
+                    continue;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+
+            // IgnoredAny skips Unicode validation. Restrict this fast path to
+            // live files so even non-usage events in archives match the timeline.
+            if usage_only
+                && !self.compressed
+                && !line.contains("token_count")
+                && !line.contains("turn_context")
+                && !line.contains("session_meta")
+                && !line.contains("task_complete")
+            {
+                if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
+                    self.malformed_lines += 1;
+                }
+                continue;
+            }
+
+            match serde_json::from_str(&line) {
+                Ok(event) => return Ok(Some(event)),
+                Err(error) if self.compressed => return Err(error.into()),
+                Err(_) => self.malformed_lines += 1,
+            }
+        }
+        Ok(None)
+    }
 }

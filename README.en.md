@@ -284,7 +284,7 @@ The dashboard scans these directories directly:
 ~/.codex/archived_sessions
 ```
 
-Both directories support plain `.jsonl` and Zstandard-compressed `.jsonl.zst` rollouts. The dashboard reads compressed files directly. When both forms exist, it prefers the plain file and counts the rollout once.
+The dashboard reads both `.jsonl` and Zstandard-compressed `.jsonl.zst` files directly from either directory. For copies of the same rollout, it counts the copy with the most valid turns once. A fully readable plain file wins a tie. The timeline and search include all distinct segments of a session.
 
 Usage:
 

@@ -1169,35 +1169,24 @@ fn codex_tool_arguments(payload: &serde_json::Value) -> serde_json::Value {
 }
 
 pub fn parse_codex_timeline(
-    reader: impl BufRead,
-    compressed: bool,
+    mut reader: crate::codex_rollout::Reader,
+    turn_offset: u32,
+    expected_turns: u32,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
 ) -> std::io::Result<()> {
     let mut current_model = "GPT-5.3-Codex".to_string();
-    let mut current_turn_no = 0u32;
-    let mut next_agent_turn_no = 1u32;
+    let mut current_turn_no = turn_offset;
+    let mut next_agent_turn_no = turn_offset.saturating_add(1);
+    let mut usage_events = 0u32;
     let mut tool_calls_map: HashMap<String, usize> = HashMap::new();
     let mut seen_user_messages: HashSet<String> = HashSet::new();
     let mut seen_agent_messages: HashSet<String> = HashSet::new();
     let mut emitted_turn_tokens: HashSet<u32> = HashSet::new();
     let mut reasoning_effort: Option<String> = None;
 
-    for line_res in reader.lines() {
-        // A plain live file may end mid-record. A damaged archive must never
-        // replace an existing search index with only the readable prefix.
-        let line = match line_res {
-            Ok(line) => line,
-            Err(error) if compressed => return Err(error),
-            Err(_) => continue,
-        };
-        let event: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(error) if compressed && !line.trim().is_empty() => return Err(error.into()),
-            Err(_) => continue,
-        };
-
+    while let Some(event) = reader.next_event(false)? {
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let timestamp = event
             .get("timestamp")
@@ -1278,6 +1267,13 @@ pub fn parse_codex_timeline(
                     .or(reasoning_effort);
             }
             "event_msg" => match payload_type {
+                "token_count"
+                    if payload
+                        .pointer("/info/total_token_usage")
+                        .is_some_and(Value::is_object) =>
+                {
+                    usage_events = usage_events.saturating_add(1);
+                }
                 "user_message" => {
                     let prompt = payload
                         .get("message")
@@ -1287,7 +1283,7 @@ pub fn parse_codex_timeline(
                     if !prompt.trim().is_empty()
                         && seen_user_messages.insert(format!("{}:{}", timestamp, prompt))
                     {
-                        current_turn_no += 1;
+                        current_turn_no = current_turn_no.saturating_add(1);
                         next_agent_turn_no = current_turn_no;
                         timeline.push(TimelineItem::UserPrompt {
                             timestamp,
@@ -1359,7 +1355,7 @@ pub fn parse_codex_timeline(
 
                     match role {
                         "user" if seen_user_messages.insert(format!("{timestamp}:{message}")) => {
-                            current_turn_no += 1;
+                            current_turn_no = current_turn_no.saturating_add(1);
                             next_agent_turn_no = current_turn_no;
                             timeline.push(TimelineItem::UserPrompt {
                                 timestamp,
@@ -1482,6 +1478,9 @@ pub fn parse_codex_timeline(
         }
     }
 
+    // A complete zstd frame can still be just the prefix of the archive
+    // we previously synced. Do not overwrite the full search index with it.
+    reader.check_turn_coverage(usage_events, expected_turns)?;
     metadata.insert(
         "selected_model".to_string(),
         serde_json::Value::String(current_model),
