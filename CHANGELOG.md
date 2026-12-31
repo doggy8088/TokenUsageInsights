@@ -4,19 +4,27 @@
 
 ## [未發行]
 
+## [1.11.3] - 2027-01-01
+
 ### 修正
 
 - 補上 [Claude Opus 5.6、Opus 5.6 Fast 與 Sonnet 5.6](https://platform.claude.com/docs/en/about-claude/pricing) 的價格，避免誤用 Claude 5 的費率。快取讀取按各模式輸入單價的 5% 估算。
 - 校正 [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) 費率。輸入含快取讀取合計超過 272,000 個 Token 時，整筆請求套用長上下文費率。`gpt-5.6` 和專案原有的兩個 Daybreak Blue 別名沿用相同規則。每日定價檢查也能讀取官方文件的 `>272K` 寫法（[#88](https://github.com/doggy8088/TokenUsageInsights/issues/88)）。
 - 修正 `config.yaml` 的模型別名比對。同一模型有多個計價分段或部署時，`5.6-sol` 這類能唯一識別模型的簡稱仍可使用。
-- 修正 Codex 將歷史紀錄壓縮為 `.jsonl.zst` 後首次同步漏算用量的問題。同名副本只計一次，優先採用有效回合最多的版本。後補的壓縮檔不再被空白原檔遮蔽（#91、#93）。
+- 修正 Codex 將歷史紀錄壓縮為 `.jsonl.zst` 後首次同步漏算用量的問題。同名副本只計一次，優先採用有效回合最多的版本。後補的壓縮檔不再被空白原檔遮蔽（[#91](https://github.com/doggy8088/TokenUsageInsights/issues/91)、[#93](https://github.com/doggy8088/TokenUsageInsights/pull/93)）。
 - 壓縮紀錄損毀或只剩已入帳回合的前段時，保留原有用量和搜尋索引。時間軸無法完整還原時會顯示提示。檔案沒有變動前不再重複解壓，也不會重複輸出錯誤（[#97](https://github.com/doggy8088/TokenUsageInsights/issues/97)）。
 - 修正同一個 Codex 會話分成多份紀錄時，搜尋與時間軸只能看到其中一段、報表回合數偏低的問題。時間軸與搜尋結果的回合編號會跨分段接續，不再跳號或重複。缺少紀錄檔的分段只能估計回合數，之後的編號可能不連續（[#96](https://github.com/doggy8088/TokenUsageInsights/issues/96)）。匯出保留各檔案的原始回合編號。
 - 分段會話缺少部分紀錄檔時，時間軸仍顯示其餘分段，並標示缺少的位置。遺失分段原有的搜尋結果會保留，其餘分段的新內容也能繼續搜尋。整個會話的紀錄檔都不在時，會明確提示找不到檔案（[#95](https://github.com/doggy8088/TokenUsageInsights/issues/95)）。
 
 ### 資料影響
 
-- 重新查詢報表時，只有使用內建費率估算的紀錄會套用新費率。供應商回報的實際費用仍優先採用，`config.yaml` 的自訂單價也會保留。Token 用量不變，無須重新匯入或遷移資料庫。
+- 重新查詢報表時，只有使用內建費率估算的紀錄會套用新費率。供應商回報的實際費用仍優先採用，`config.yaml` 的自訂單價也會保留。
+- 更新後首次同步會自動補入先前漏算的 Codex 壓縮紀錄，歷史 Token 用量和預估費用可能因此增加。既有用量會保留，無須重新匯入、遷移資料庫或調整環境變數。
+
+### 相容性
+
+- 全域搜尋 API 的 `item_index` 可能是 `null`，代表該筆內容所在的紀錄檔已不存在，無法跳轉。
+- 開啟紀錄檔已不存在的 Codex 會話時，API 由 HTTP 400 改為 404，`reason` 為 `file_missing`。讀取檔案時發生作業系統錯誤則回應 500。
 
 ## [1.11.2] - 2026-12-31
 
@@ -1376,7 +1384,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.2...HEAD
+[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.3...HEAD
+[1.11.3]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.2...v1.11.3
 [1.11.2]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.1...v1.11.2
 [1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
