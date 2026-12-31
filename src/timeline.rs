@@ -1168,17 +1168,31 @@ fn codex_tool_arguments(payload: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Appends one rollout and returns the last turn number shown so far.
+///
+/// The timeline counts prompts while stored usage counts `token_count` events,
+/// so a session split over several rollouts needs a separate offset for each:
+/// `shown_turns` continues the visible numbers, `turn_offset` finds the usage.
 pub fn parse_codex_timeline(
     mut reader: crate::codex_rollout::Reader,
+    shown_turns: u32,
     turn_offset: u32,
     expected_turns: u32,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
-) -> std::io::Result<()> {
+) -> std::io::Result<u32> {
+    // Without the upper bound, a prompt that never produced usage would show
+    // the usage of the next rollout.
+    let turn_usage = |turn_no: u32| {
+        let local = turn_no.saturating_sub(shown_turns);
+        (expected_turns == 0 || local <= expected_turns)
+            .then(|| db_entries.get(&turn_offset.saturating_add(local)))
+            .flatten()
+    };
     let mut current_model = "GPT-5.3-Codex".to_string();
-    let mut current_turn_no = turn_offset;
-    let mut next_agent_turn_no = turn_offset.saturating_add(1);
+    let mut current_turn_no = shown_turns;
+    let mut next_agent_turn_no = shown_turns.saturating_add(1);
     let mut usage_events = 0u32;
     let mut tool_calls_map: HashMap<String, usize> = HashMap::new();
     let mut seen_user_messages: HashSet<String> = HashSet::new();
@@ -1304,7 +1318,7 @@ pub fn parse_codex_timeline(
                     {
                         let turn_no = next_agent_turn_no.max(1);
                         let tokens = if emitted_turn_tokens.insert(turn_no) {
-                            db_entries.get(&turn_no).map(|(stats, model)| {
+                            turn_usage(turn_no).map(|(stats, model)| {
                                 current_model = model.clone();
                                 stats.clone()
                             })
@@ -1369,7 +1383,7 @@ pub fn parse_codex_timeline(
                         {
                             let turn_no = next_agent_turn_no.max(1);
                             let tokens = if emitted_turn_tokens.insert(turn_no) {
-                                db_entries.get(&turn_no).map(|(stats, model)| {
+                                turn_usage(turn_no).map(|(stats, model)| {
                                     current_model = model.clone();
                                     stats.clone()
                                 })
@@ -1485,7 +1499,9 @@ pub fn parse_codex_timeline(
         "selected_model".to_string(),
         serde_json::Value::String(current_model),
     );
-    Ok(())
+    // A rollout may start with replies before its first prompt.
+    let last_reply = emitted_turn_tokens.into_iter().max().unwrap_or_default();
+    Ok(current_turn_no.max(last_reply))
 }
 
 fn claude_text_from_content(content: &serde_json::Value) -> String {
