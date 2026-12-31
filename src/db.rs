@@ -12945,6 +12945,12 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn assert_only_codex_transcript(conn: &Connection, expected: &Path) {
+        let paths = distinct_transcripts(conn, "codex");
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(Path::new(&paths[0]), expected);
+    }
+
     #[test]
     fn codex_zstd_duplicates_choose_turn_coverage_and_recheck_changed_copies() {
         let root = temp_jsonl_path("codex-zstd-copies").with_extension("");
@@ -12970,10 +12976,7 @@ mod tests {
             sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
             assert_eq!(count_agent_rows(&conn, "codex"), turns);
             assert_eq!(sum_agent_delta_total(&conn, "codex"), tokens);
-            assert_eq!(
-                distinct_transcripts(&conn, "codex"),
-                [path.to_string_lossy()]
-            );
+            assert_only_codex_transcript(&conn, path);
             let changes = |db: &Connection| {
                 db.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
                     .unwrap()
@@ -13020,10 +13023,7 @@ mod tests {
                 sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
                 assert_eq!(count_agent_rows(&conn, "codex"), 2);
                 assert_eq!(sum_agent_delta_total(&conn, "codex"), 1750);
-                assert_eq!(
-                    distinct_transcripts(&conn, "codex"),
-                    [packed.to_string_lossy()]
-                );
+                assert_only_codex_transcript(&conn, &packed);
             }
             fs::remove_dir_all(root).unwrap();
         }
