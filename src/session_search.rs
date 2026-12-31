@@ -11,8 +11,8 @@ use std::{
 use crate::{
     db,
     reporting::group_sessions,
-    session_details::parse_session_timeline_file,
-    session_files::{resolve_session_file_path, SessionFileResolutionContext},
+    session_details::parse_session_timeline_files,
+    session_files::{resolve_session_files, SessionFile, SessionFileResolutionContext},
     timeline::TimelineItem,
 };
 
@@ -37,7 +37,7 @@ pub(crate) struct SessionSearchResponse {
 struct SearchableSession {
     session_id: String,
     assistant_type: String,
-    transcript_path: Option<String>,
+    transcripts: db::SessionTranscripts,
     source_kind: String,
     source_dir_key: Option<String>,
     parent_session_id: Option<String>,
@@ -65,13 +65,9 @@ fn build_searchable_sessions(
     )
     .into_iter()
     .map(|(identity, group)| {
-        let mut transcript_path = None;
         let mut agent_nickname = None;
         let mut model = None;
         for entry in group.entries {
-            if transcript_path.is_none() {
-                transcript_path = entry.transcript_path;
-            }
             if entry.agent_nickname.is_some() {
                 agent_nickname = entry.agent_nickname;
             }
@@ -82,7 +78,7 @@ fn build_searchable_sessions(
         SearchableSession {
             session_id: identity.session_id,
             assistant_type: identity.assistant_type,
-            transcript_path,
+            transcripts: group.transcripts,
             source_kind: identity.source_kind,
             source_dir_key: identity.source_dir_key,
             // 身分鍵（SessionIdentity）已含父層，直接沿用同一組欄位，
@@ -134,10 +130,10 @@ pub(crate) fn search_user_prompts(
             continue;
         }
 
-        let filepath = match resolve_session_file_path(
+        let files = match resolve_session_files(
             &session.assistant_type,
             &session.session_id,
-            session.transcript_path.as_deref(),
+            &session.transcripts,
             &session.source_kind,
             SessionFileResolutionContext {
                 copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -145,17 +141,17 @@ pub(crate) fn search_user_prompts(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(path) if path.exists() => path,
+            Ok(files) if files.iter().all(|file| file.path.exists()) => files,
             _ => {
                 unavailable_sessions += 1;
                 continue;
             }
         };
         let db_entries = HashMap::new();
-        let (timeline, _) = match parse_session_timeline_file(
+        let (timeline, _) = match parse_session_timeline_files(
             &session.assistant_type,
             &session.source_kind,
-            &filepath,
+            &files,
             &db_entries,
             None,
             session.agent_nickname.as_deref(),
@@ -367,6 +363,39 @@ fn resolve_doc_timestamp_and_date(
         .unwrap_or(default_date)
         .to_string();
     (date, ts)
+}
+
+/// Each continuation contributes to the cache key, including changes to an
+/// older file whose mtime would otherwise be hidden behind a newer segment.
+fn session_file_signature(
+    session: &db::SearchableSessionMeta,
+    files: &[SessionFile],
+) -> Option<(i64, i64)> {
+    let first = files.first()?;
+    // Preserve the existing cache for sessions that only have a live JSONL.
+    if session.assistant_type != "codex"
+        || (files.len() == 1 && !crate::codex_rollout::is_compressed(&first.path))
+    {
+        return compute_file_signature(&session.source_kind, &first.path);
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut size = 0u64;
+    for file in files {
+        let metadata = fs::metadata(&file.path).ok()?;
+        size = size.saturating_add(metadata.len());
+        (
+            &file.path,
+            file.last_turn,
+            metadata.len(),
+            db::file_modified_nanos(&metadata),
+        )
+            .hash(&mut hash);
+    }
+    Some((
+        size.min(i64::MAX as u64) as i64,
+        (hash.finish() & i64::MAX as u64) as i64,
+    ))
 }
 
 fn compute_file_signature(source_kind: &str, filepath: &Path) -> Option<(i64, i64)> {
@@ -638,10 +667,10 @@ pub(crate) fn sync_search_index_with_cancel(
             continue;
         }
 
-        let filepath = match resolve_session_file_path(
+        let files = match resolve_session_files(
             &session.assistant_type,
             &session.session_id,
-            session.transcript_path.as_deref(),
+            &session.transcripts,
             &session.source_kind,
             SessionFileResolutionContext {
                 copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -649,15 +678,14 @@ pub(crate) fn sync_search_index_with_cancel(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(path) if path.exists() => path,
+            Ok(files) if files.iter().all(|file| file.path.exists()) => files,
             _ => continue,
         };
 
-        let Some((file_size, file_mtime)) = compute_file_signature(&session.source_kind, &filepath)
-        else {
+        let Some((file_size, file_mtime)) = session_file_signature(&session, &files) else {
             continue;
         };
-        let file_path_str = filepath.to_string_lossy().into_owned();
+        let file_path_str = files[0].path.to_string_lossy().into_owned();
 
         if let Some(existing) = existing_map.get(&session_key) {
             if existing.index_version == SEARCH_INDEX_VERSION
@@ -689,10 +717,10 @@ pub(crate) fn sync_search_index_with_cancel(
         }
 
         let db_entries = HashMap::new();
-        let Ok((timeline, _)) = parse_session_timeline_file(
+        let Ok((timeline, _)) = parse_session_timeline_files(
             &session.assistant_type,
             &session.source_kind,
-            &filepath,
+            &files,
             &db_entries,
             None,
             session.agent_nickname.as_deref(),

@@ -284,6 +284,8 @@ $env:VSCODE_USER_DATA_DIR = "C:\path\to\vscode-user-data"; & "$HOME\bin\token-us
 ~/.codex/archived_sessions
 ```
 
+どちらのディレクトリでも `.jsonl` と Zstandard 圧縮された `.jsonl.zst` を直接読み込めます。同じ rollout が複数ある場合は、有効なターン数が最も多いものだけを集計します。同数の場合は、最後まで読み取れる非圧縮ファイルを優先します。タイムラインと検索には、同じ Session の各区間がすべて含まれます。
+
 使用方法：
 
 1. Codex Desktop または Codex CLI を通常どおり使い、少なくとも 1 つの Session を作成します。

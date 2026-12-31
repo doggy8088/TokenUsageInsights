@@ -284,6 +284,8 @@ The dashboard scans these directories directly:
 ~/.codex/archived_sessions
 ```
 
+The dashboard reads both `.jsonl` and Zstandard-compressed `.jsonl.zst` files directly from either directory. For copies of the same rollout, it counts the copy with the most valid turns once. A fully readable plain file wins a tie. The timeline and search include all distinct segments of a session.
+
 Usage:
 
 1. Use Codex Desktop or Codex CLI normally to create at least one session.

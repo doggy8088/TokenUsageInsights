@@ -8,7 +8,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    db::{DatedUsageEntry, TokenStats, UsageEntry},
+    db::{DatedUsageEntry, SessionTranscripts, TokenStats, UsageEntry},
     pricing::PreparedPricingRules,
     session_identity::SessionIdentity,
 };
@@ -617,9 +617,10 @@ fn summarize_delta_usage(
         .unwrap_or_default()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SessionGroup {
     pub entries: Vec<UsageEntry>,
+    pub transcripts: SessionTranscripts,
 }
 
 pub(crate) type SessionMap = HashMap<SessionIdentity, SessionGroup>;
@@ -627,15 +628,20 @@ pub(crate) type SessionMap = HashMap<SessionIdentity, SessionGroup>;
 pub(crate) fn group_sessions<'a>(
     entries: impl IntoIterator<Item = (&'a UsageEntry, &'a str)>,
 ) -> SessionMap {
-    let mut sessions = HashMap::new();
+    let mut sessions = SessionMap::new();
     for (entry, assistant_type) in entries {
-        sessions
+        let group = sessions
             .entry(SessionIdentity::from_entry(assistant_type, entry))
-            .or_insert_with(|| SessionGroup {
-                entries: Vec::new(),
-            })
-            .entries
-            .push(entry.clone());
+            .or_default();
+        group.transcripts.observe(
+            assistant_type,
+            entry.transcript_path.as_deref(),
+            entry.turn_no,
+        );
+        group.entries.push(entry.clone());
+    }
+    for group in sessions.values_mut() {
+        group.transcripts.number_report_turns(&mut group.entries);
     }
     sessions
 }

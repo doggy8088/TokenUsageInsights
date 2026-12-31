@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=43';
+import i18n from './i18n.js?v=44';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -5141,7 +5141,9 @@ async function openSessionTimeline(session, trigger = document.activeElement, op
       const reasonMessage = {
         no_events_yet: 'drawer_no_events_yet',
         file_missing: 'drawer_file_missing',
-        content_unavailable: 'drawer_content_unavailable',
+        content_unavailable: assistant === 'codex'
+          ? 'drawer_codex_content_unavailable'
+          : 'drawer_content_unavailable',
       }[error.reason];
       const message = reasonMessage
         ? t(reasonMessage)

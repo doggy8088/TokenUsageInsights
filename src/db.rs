@@ -12,7 +12,7 @@ mod codex;
 mod cursor;
 
 use claude::{find_claude_session_files, parse_claude_session_file};
-use codex::{find_codex_session_files, parse_codex_session_file_with_diagnostics};
+use codex::parse_codex_session_file_with_diagnostics;
 pub(crate) use cursor::parse_cursor_timestamp;
 #[cfg(test)]
 use cursor::sync_cursor_usage_logs;
@@ -75,18 +75,20 @@ pub(crate) fn load_sync_state_for_prefix(
 }
 
 fn find_jsonl_files(dir: &Path) -> Vec<PathBuf> {
+    find_transcript_files(dir, |path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    })
+}
+
+fn find_transcript_files(dir: &Path, accept: fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                files.extend(find_jsonl_files(&path));
-            } else if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-            {
+                files.extend(find_transcript_files(&path, accept));
+            } else if path.is_file() && accept(&path) {
                 files.push(path);
             }
         }
@@ -324,9 +326,7 @@ const CODEX_ROLLOUT_IMPORT_DEDUPE_DELETE_SQL: &str = "DELETE FROM usage_entries
                    OR imported.import_batch_id IS NOT NULL)
        )";
 
-/// Every Codex rollout transcript is named `rollout-<timestamp>-<session>
-/// [_<rollout>].jsonl`. Other files can live in the same directories, so only
-/// this prefix may become a rollout identity.
+/// Only Codex rollouts, whether plain or compressed, get a rollout identity.
 const CODEX_ROLLOUT_FILE_PREFIX: &str = "rollout-";
 const COPILOT_SOURCE_KIND_MIGRATION_KEY: &str = "migration:copilot_source_kind_v1";
 
@@ -2293,7 +2293,7 @@ fn insert_vscode_usage_entry(
     )
 }
 
-fn file_modified_nanos(metadata: &fs::Metadata) -> i64 {
+pub(crate) fn file_modified_nanos(metadata: &fs::Metadata) -> i64 {
     metadata
         .modified()
         .ok()
@@ -6361,34 +6361,22 @@ fn load_codex_transcript_paths(conn: &Connection) -> Result<HashMap<String, Vec<
 
 /// Stable identity of one Codex rollout transcript.
 ///
-/// Codex writes every transcript as
-/// `rollout-<timestamp>-<session>[_<rollout>].jsonl` and keeps that file name
-/// when it moves a session from `sessions` to `archived_sessions`. The file
-/// name therefore identifies one transcript across directory moves, keeps
-/// continuation segments of one session apart, and collapses copied
-/// transcripts of the same rollout into a single identity.
+/// Moving or compressing a rollout does not change its identity. Preserve the
+/// optional rollout segment so continuations of a session stay distinct.
 ///
-/// Only that documented prefix yields an identity. Other `.jsonl` files can
+/// Only the `rollout-` prefix yields an identity. Other `.jsonl` files can
 /// live in the Codex directories, and an imported row can carry a path from
 /// another machine, so adopting them as rollouts would let a later local file
 /// with the same name purge unrelated rows.
 fn codex_rollout_identity(path: &str) -> Option<String> {
+    codex_rollout_stem(path).map(|stem| format!("rollout={stem}"))
+}
+
+fn codex_rollout_stem(path: &str) -> Option<&str> {
     let file_name = path.rsplit(['/', '\\']).next()?;
-    let (stem, extension) = file_name.rsplit_once('.')?;
+    let stem = crate::codex_rollout::stem(file_name)?.trim();
 
-    // Codex always writes rollouts as `.jsonl`, so another extension (or none)
-    // can only come from an unrelated file that happens to share the name.
-    if !extension.eq_ignore_ascii_case("jsonl") {
-        return None;
-    }
-
-    let stem = stem.trim();
-
-    if !stem.starts_with(CODEX_ROLLOUT_FILE_PREFIX) {
-        return None;
-    }
-
-    Some(format!("rollout={stem}"))
+    stem.starts_with(CODEX_ROLLOUT_FILE_PREFIX).then_some(stem)
 }
 
 /// One Codex transcript file together with the identity of its file name.
@@ -6397,13 +6385,20 @@ struct CodexTranscript {
     path: PathBuf,
     identity: String,
     size: u64,
+    modified: i64,
+    compressed: bool,
     active: bool,
 }
 
 fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
     let mut transcripts = Vec::new();
 
-    for filepath in find_codex_session_files(dir) {
+    for filepath in find_transcript_files(dir, |path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::codex_rollout::stem)
+            .is_some()
+    }) {
         let Ok(metadata) = fs::metadata(&filepath) else {
             continue;
         };
@@ -6412,9 +6407,11 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
         };
 
         transcripts.push(CodexTranscript {
+            compressed: crate::codex_rollout::is_compressed(&filepath),
             path: filepath,
             identity,
             size: metadata.len(),
+            modified: file_modified_nanos(&metadata),
             active: dir.file_name().is_some_and(|name| name == "sessions"),
         });
     }
@@ -6422,94 +6419,83 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
     transcripts
 }
 
-/// Rank transcripts that share one rollout identity so that the most complete
-/// copy wins: more content first, then the live `sessions` directory (Codex
-/// only moves a transcript to `archived_sessions` once it stops appending to
-/// it), and finally the path so the choice never depends on directory order.
-fn codex_transcript_canonical_rank(transcript: &CodexTranscript) -> (u64, bool, String) {
-    (
-        transcript.size,
-        transcript.active,
-        transcript.path.to_string_lossy().into_owned(),
-    )
-}
-
-/// Highest ranked copy of a rollout that parses completely *and* covers more
-/// turns than the canonical transcript could provide, or `None` when no copy can
-/// stand in for the canonical file.
-fn usable_codex_duplicate(
-    duplicates: &[CodexTranscript],
-    canonical_entries: usize,
-) -> Option<&CodexTranscript> {
-    duplicates
-        .iter()
-        .filter(|duplicate| {
-            matches!(
-                parse_codex_session_file_with_diagnostics(&duplicate.path),
-                Ok(parsed) if parsed.malformed_lines == 0
-                    && parsed.entries.len() > canonical_entries
-            )
-        })
-        .max_by_key(|duplicate| codex_transcript_canonical_rank(duplicate))
-}
-
-/// Stored transcript path spellings whose rows must disappear once the
-/// canonical copy of a rollout has been written.
-fn stale_codex_copy_paths(
-    transcript_paths: &HashMap<String, Vec<String>>,
-    duplicates: &[CodexTranscript],
-) -> Vec<String> {
-    let mut stale_paths: Vec<String> = Vec::new();
-
-    for duplicate in duplicates {
-        let key = codex_transcript_path_key(&duplicate.path.to_string_lossy());
-        let Some(stored_paths) = transcript_paths.get(&key) else {
-            continue;
-        };
-
-        for stored_path in stored_paths {
-            if !stale_paths.contains(stored_path) {
-                stale_paths.push(stored_path.clone());
-            }
+/// Keep the size cursor for lone live JSONL files. For an archive or a set of
+/// copies the cursor must also change when a sibling appears, disappears or is
+/// rewritten at the same size. The group is sorted by path before hashing.
+fn codex_rollout_signature(group: &[CodexTranscript]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if let [only] = group {
+        if !only.compressed {
+            return only.size;
         }
     }
-
-    stale_paths
-}
-
-/// Drop the rows of rollout copies that lost the canonical choice. Imported
-/// rows are kept: they belong to the import batch, not to the local copy.
-fn remove_stale_codex_copy_rows(
-    tx: &rusqlite::Transaction<'_>,
-    stale_copy_paths: &[String],
-) -> Result<(), String> {
-    for stale_path in stale_copy_paths {
-        tx.execute(
-            "DELETE FROM usage_entries
-             WHERE assistant_type = 'codex'
-               AND transcript_path = ?
-               AND import_source_id IS NULL
-               AND import_batch_id IS NULL",
-            params![stale_path],
-        )
-        .map_err(|error| format!("清除重複 Codex transcript 資料失敗: {error}"))?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for file in group {
+        (&file.path, file.size, file.modified).hash(&mut hash);
     }
-
-    Ok(())
+    hash.finish() & i64::MAX as u64
 }
 
-/// Remove every row of one rollout before its transcript is rewritten: rows
-/// carrying the rollout identity (written from another location or by an older
-/// parser), rows stored under a previous spelling of the path, rows of copies
-/// that lost the canonical choice, and rows written before rollout identities
-/// existed. Imported rows are excluded everywhere so a local transcript never
-/// deletes data that belongs to an import batch.
+/// Dropping a whole zstd frame can leave a valid archive. Compare the surviving
+/// turns with the stored prefix before allowing a shorter snapshot to replace
+/// it. A genuinely different transcript may still correct earlier usage.
+fn codex_would_lose_turns(
+    conn: &Connection,
+    identity: &str,
+    entries: &[UsageEntry],
+    damaged_copy: bool,
+    has_archive: bool,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT turn_no, session_id, timestamp, tokens_total, transcript_path,
+                tokens_input, tokens_output, tokens_cache_read
+         FROM usage_entries
+         WHERE assistant_type = 'codex' AND usage_identity <> '' AND usage_identity = ?
+           AND import_source_id IS NULL AND import_batch_id IS NULL",
+    )?;
+    let mut rows = stmt.query([identity])?;
+    let mut has_tail = false;
+    while let Some(row) = rows.next()? {
+        let Some(index) = row.get::<_, usize>(0)?.checked_sub(1) else {
+            continue;
+        };
+        let Some(entry) = entries.get(index) else {
+            // A compressed copy may have disappeared, leaving a stale plain
+            // sibling. Keep the existing semantics for live-only rewrites.
+            has_tail |= damaged_copy
+                || has_archive
+                || row
+                    .get::<_, Option<String>>(4)?
+                    .is_some_and(|path| crate::codex_rollout::is_compressed(Path::new(&path)));
+            continue;
+        };
+        // A damaged sibling may own the missing turns, even if another copy
+        // contains different usage. Do not delete either copy in that case.
+        if damaged_copy {
+            continue;
+        }
+        let Some(tokens) = &entry.tokens else {
+            return Ok(false);
+        };
+        if entry.session_id != row.get::<_, String>(1)?
+            || entry.timestamp != row.get::<_, String>(2)?
+            || Some(tokens.total) != row.get::<_, Option<u64>>(3)?
+            || Some(tokens.input) != row.get::<_, Option<u64>>(5)?
+            || Some(tokens.output) != row.get::<_, Option<u64>>(6)?
+            || tokens.cache_read != row.get::<_, Option<u64>>(7)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(has_tail)
+}
+
+/// Remove local rows for this identity and any pre-migration spelling of its
+/// paths. An import batch always retains ownership of its own turns.
 fn purge_codex_transcript_rows(
     tx: &rusqlite::Transaction<'_>,
     identity: &str,
-    transcript_path: &str,
-    known_transcript_paths: Option<&Vec<String>>,
-    stale_copy_paths: &[String],
+    stored_paths: &[&str],
 ) -> Result<(), String> {
     // `usage_identity <> ''` keeps the partial identity index usable.
     tx.execute(
@@ -6523,41 +6509,28 @@ fn purge_codex_transcript_rows(
     )
     .map_err(|error| format!("清空舊 Codex rollout 資料失敗: {error}"))?;
 
-    for existing_path in known_transcript_paths.into_iter().flatten() {
+    for path in stored_paths {
         tx.execute(
             "DELETE FROM usage_entries
              WHERE assistant_type = 'codex'
                AND transcript_path = ?
                AND import_source_id IS NULL
                AND import_batch_id IS NULL",
-            params![existing_path],
+            params![path],
         )
         .map_err(|error| format!("清空舊 Codex transcript 資料失敗: {error}"))?;
     }
-
-    remove_stale_codex_copy_rows(tx, stale_copy_paths)?;
-
-    tx.execute(
-        "DELETE FROM usage_entries
-         WHERE assistant_type = 'codex'
-           AND transcript_path = ?
-           AND import_source_id IS NULL
-           AND import_batch_id IS NULL",
-        params![transcript_path],
-    )
-    .map_err(|error| format!("清空舊 Codex transcript 資料失敗: {error}"))?;
-
     Ok(())
 }
 
 fn codex_transcript_needs_sync(
-    current_size: u64,
+    signature: u64,
     last_synced_state: Option<(u64, i64)>,
     transcript_is_current: bool,
 ) -> bool {
     match last_synced_state {
         None => true,
-        Some((last_synced_size, _)) if last_synced_size != current_size => true,
+        Some((previous_signature, _)) if previous_signature != signature => true,
         Some((_, last_synced_time)) => {
             !transcript_is_current && last_synced_time != CODEX_EMPTY_TRANSCRIPT_SYNC_TIME
         }
@@ -6623,7 +6596,7 @@ fn sync_codex_usage_logs_from_with_cancel(
     }
 
     let transcript_paths = load_codex_transcript_paths(conn)?;
-    let mut sync_states = load_sync_state_for_prefix(conn, "codex");
+    let sync_states = load_sync_state_for_prefix(conn, "codex");
 
     // Process newest rollouts first (`rollout-YYYY-MM-DD...` keys sort chronologically)
     // so today's and recent sessions appear on the dashboard immediately.
@@ -6631,164 +6604,111 @@ fn sync_codex_usage_logs_from_with_cancel(
         if should_cancel() {
             return Ok(());
         }
-        let Some(canonical) = group
-            .iter()
-            .max_by_key(|transcript| codex_transcript_canonical_rank(transcript))
-            .cloned()
-        else {
-            continue;
-        };
-
-        // Copies of the same rollout are dropped inside the canonical write's
-        // transaction, so a reader never observes the rollout without rows and
-        // a failed or empty canonical file leaves the copies intact.
-        let duplicates: Vec<CodexTranscript> = group
-            .iter()
-            .filter(|entry| entry.path != canonical.path)
-            .cloned()
-            .collect();
-
         sync_codex_transcript(
             conn,
             codex_dir,
             &identity,
-            &canonical,
+            &group,
             &transcript_paths,
-            &mut sync_states,
-            &duplicates,
-            true,
+            &sync_states,
         )?;
     }
-
     Ok(())
 }
 
-/// Sync one Codex rollout transcript, replacing every row of that rollout.
-// Internal helper passing preloaded transcript_paths and sync_states caches to avoid per-file queries.
-#[allow(clippy::too_many_arguments)]
+/// Sync each rollout once. Only changed groups have to open their files, and
+/// each candidate is parsed at most once, including the one we eventually write.
 fn sync_codex_transcript(
     conn: &mut Connection,
     codex_dir: &Path,
     identity: &str,
-    transcript: &CodexTranscript,
+    group: &[CodexTranscript],
     transcript_paths: &HashMap<String, Vec<String>>,
-    sync_states: &mut HashMap<String, (u64, i64)>,
-    duplicates: &[CodexTranscript],
-    allow_fallback: bool,
+    sync_states: &HashMap<String, (u64, i64)>,
 ) -> Result<(), String> {
-    let state_path = portable_relative_path(codex_dir, &transcript.path);
-    let state_key = format!("codex:{}", state_path);
+    let signature = codex_rollout_signature(group);
+    let state_key =
+        |file: &CodexTranscript| format!("codex:{}", portable_relative_path(codex_dir, &file.path));
+    let stored_paths_for = |file: &CodexTranscript| {
+        transcript_paths.get(&codex_transcript_path_key(&file.path.to_string_lossy()))
+    };
 
-    let last_synced_state: Option<(u64, i64)> = sync_states.get(&state_key).copied();
-
-    let current_size = transcript.size;
-    let transcript_path = transcript.path.to_string_lossy().into_owned();
-    let transcript_path_key = codex_transcript_path_key(&transcript_path);
-    let known_transcript_paths = transcript_paths.get(&transcript_path_key);
-    let transcript_is_current = known_transcript_paths.is_some();
-    let stale_copy_paths = stale_codex_copy_paths(transcript_paths, duplicates);
-    // The empty marker also covers transcripts that only parsed partially, so a
-    // state that carries it must never justify dropping the copies: the rows
-    // stored for them may be the only complete record of the rollout.
-    let state_is_complete = !matches!(
-        last_synced_state,
-        Some((_, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME))
-    );
-
-    if !codex_transcript_needs_sync(current_size, last_synced_state, transcript_is_current) {
-        // The canonical transcript is already stored, so copies that were
-        // synced before it won the canonical choice can be dropped safely.
-        if transcript_is_current && state_is_complete && !stale_copy_paths.is_empty() {
-            let tx = conn
-                .transaction()
-                .map_err(|error| format!("Transaction BEGIN 失敗: {error}"))?;
-            remove_stale_codex_copy_rows(&tx, &stale_copy_paths)?;
-            tx.commit()
-                .map_err(|error| format!("Transaction COMMIT 失敗: {error}"))?;
-            bump_sync_data_revision();
-        }
+    // The selected file may be any member of the group. A cursor for a lone
+    // empty or partial file no longer matches after a new copy is added.
+    if group.iter().any(|file| {
+        let state = sync_states.get(&state_key(file)).copied();
+        !codex_transcript_needs_sync(signature, state, stored_paths_for(file).is_some())
+    }) {
         return Ok(());
     }
 
-    let parsed = parse_codex_session_file_with_diagnostics(&transcript.path);
-
-    if let Err(error) = &parsed {
-        eprintln!("解析 Codex 會話檔案 {:?} 失敗: {}", transcript.path, error);
-    }
-
-    let parsed_completely = matches!(&parsed, Ok(parsed) if parsed.malformed_lines == 0);
-    let has_usage = matches!(&parsed, Ok(parsed) if !parsed.entries.is_empty());
-
-    // The canonical choice prefers the longest file, which can be a transcript
-    // that is still being written or is damaged, while a copy of it still holds
-    // the complete usage. With no local rows stored yet there is nothing to
-    // protect, so the usage is taken from the copy that parses cleanly and covers
-    // more turns instead of recording the rollout as incomplete.
-    if allow_fallback && !transcript_is_current && (!has_usage || !parsed_completely) {
-        let canonical_entries = match &parsed {
-            Ok(parsed) => parsed.entries.len(),
-            Err(_) => 0,
-        };
-        if let Some(fallback) = usable_codex_duplicate(duplicates, canonical_entries) {
-            let remaining: Vec<CodexTranscript> = duplicates
-                .iter()
-                .filter(|duplicate| duplicate.path != fallback.path)
-                .cloned()
-                .collect();
-            return sync_codex_transcript(
-                conn,
-                codex_dir,
-                identity,
-                fallback,
-                transcript_paths,
-                sync_states,
-                &remaining,
-                false,
-            );
-        }
-    }
-
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(()),
+    let mut damaged_copy = false;
+    let best = group
+        .iter()
+        .filter_map(
+            |file| match parse_codex_session_file_with_diagnostics(&file.path) {
+                Ok(parsed) => {
+                    damaged_copy |= parsed.malformed_lines != 0;
+                    Some((file, parsed))
+                }
+                Err(error) => {
+                    damaged_copy = true;
+                    eprintln!("解析 Codex 會話檔案 {:?} 失敗: {error}", file.path);
+                    None
+                }
+            },
+        )
+        .max_by_key(|(file, parsed)| {
+            // Compression level can reverse the size ordering. Prefer coverage,
+            // then a complete parse, then a plain file. Size only breaks plain ties.
+            (
+                parsed.entries.len(),
+                parsed.malformed_lines == 0,
+                !file.compressed,
+                if file.compressed { 0 } else { file.size },
+                file.active,
+                &file.path,
+            )
+        });
+    let Some((transcript, parsed)) = best else {
+        return Ok(());
     };
+    let state_key = state_key(transcript);
+    let transcript_is_current = stored_paths_for(transcript).is_some();
+    let parsed_completely = parsed.malformed_lines == 0;
+    let has_archive = group.iter().any(|file| file.compressed);
 
-    if parsed.entries.is_empty() {
-        // The rollout has no usage yet, so existing rows (including copies)
-        // stay until the transcript carries data.
+    if parsed.entries.is_empty()
+        || (parsed_completely
+            && (damaged_copy || has_archive || !transcript_is_current)
+            && codex_would_lose_turns(conn, identity, &parsed.entries, damaged_copy, has_archive)
+                .map_err(|error| format!("檢查既有 Codex 回合失敗: {error}"))?)
+    {
+        // Keep a retryable cursor without discarding any existing rows.
         conn.execute(
             "INSERT OR REPLACE INTO sync_state
              (filename, last_synced_size, last_synced_time)
              VALUES (?, ?, ?)",
-            params![
-                state_key,
-                current_size as i64,
-                CODEX_EMPTY_TRANSCRIPT_SYNC_TIME
-            ],
+            params![state_key, signature, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME],
         )
-        .map_err(|error| format!("記錄空白 Codex transcript 同步狀態失敗: {error}"))?;
-        sync_states.insert(state_key, (current_size, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME));
+        .map_err(|error| format!("記錄未完整的 Codex transcript 同步狀態失敗: {error}"))?;
         return Ok(());
     }
-
-    // A transcript with unreadable lines was caught mid-write or is damaged, so
-    // the parsed entries may be a prefix of the real usage. Replacing the stored
-    // rows in that state would drop the turns that only the other copies still
-    // hold, so the parsed entries are added without clearing anything.
-    let parsed_completely = parsed.malformed_lines == 0;
 
     let tx = conn
         .transaction()
         .map_err(|error| format!("Transaction BEGIN 失敗: {error}"))?;
 
+    // A partially written live file may add new turns, but must never remove
+    // stored rows. Only a complete parse can replace the entire rollout.
     if parsed_completely {
-        purge_codex_transcript_rows(
-            &tx,
-            identity,
-            &transcript_path,
-            known_transcript_paths,
-            &stale_copy_paths,
-        )?;
+        let stored_paths = group
+            .iter()
+            .filter_map(stored_paths_for)
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        purge_codex_transcript_rows(&tx, identity, &stored_paths)?;
     }
 
     let mut success = true;
@@ -6907,14 +6827,13 @@ fn sync_codex_transcript(
 
         let update_state_res = tx.execute(
             "INSERT OR REPLACE INTO sync_state (filename, last_synced_size, last_synced_time) VALUES (?, ?, ?)",
-            params![state_key, current_size as i64, last_synced_time],
+            params![state_key, signature, last_synced_time],
         );
 
         if update_state_res.is_ok() {
             if let Err(e) = tx.commit() {
                 eprintln!("Transaction COMMIT 失敗: {}", e);
             } else {
-                sync_states.insert(state_key, (current_size, last_synced_time));
                 if wrote_local_rows || parsed_completely {
                     bump_sync_data_revision();
                 }
@@ -8512,6 +8431,82 @@ pub fn get_usage_entries_by_date(
     query_usage_entries(conn, DateMatch::Exact(date), assistant)
 }
 
+/// Files in first-usage order for one already scoped session. Only Codex
+/// continuations have independent turn numbers and need multiple transcripts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionTranscripts {
+    pub(crate) files: Vec<TranscriptSegment>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TranscriptSegment {
+    pub(crate) path: String,
+    pub(crate) last_turn: u32,
+}
+
+impl TranscriptSegment {
+    fn matches(&self, path: &str) -> bool {
+        self.path == path
+            || codex_rollout_stem(path)
+                .is_some_and(|stem| codex_rollout_stem(&self.path) == Some(stem))
+    }
+}
+
+impl SessionTranscripts {
+    /// Returns the segment index so token stats and the timeline use the same
+    /// turn offsets. A partial write may leave two paths for a single rollout.
+    pub(crate) fn observe(&mut self, assistant: &str, path: Option<&str>, turn: u32) -> usize {
+        let Some(path) = path else { return 0 };
+        if assistant != "codex" && !self.files.is_empty() {
+            return 0;
+        }
+        if let Some((index, file)) = self
+            .files
+            .iter_mut()
+            .enumerate()
+            .find(|(_, file)| file.matches(path))
+        {
+            if turn > file.last_turn {
+                file.last_turn = turn;
+                if file.path != path {
+                    file.path = path.to_owned();
+                }
+            }
+            return index;
+        }
+        self.files.push(TranscriptSegment {
+            path: path.to_owned(),
+            last_turn: turn,
+        });
+        self.files.len() - 1
+    }
+
+    pub(crate) fn with_offsets(&self) -> impl Iterator<Item = (&TranscriptSegment, u32)> {
+        let mut offset = 0u32;
+        self.files.iter().map(move |file| {
+            let start = offset;
+            offset = offset.saturating_add(file.last_turn);
+            (file, start)
+        })
+    }
+
+    /// Only report copies get session-wide numbers. The database and exports
+    /// keep rollout-local numbers for deduplication and import rollback.
+    pub(crate) fn number_report_turns(&self, entries: &mut [UsageEntry]) {
+        if self.files.len() <= 1 {
+            return;
+        }
+        for entry in entries {
+            if let Some(path) = &entry.transcript_path {
+                if let Some((_, offset)) = self.with_offsets().find(|(file, _)| file.matches(path))
+                {
+                    entry.turn_no = entry.turn_no.saturating_add(offset);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SearchableSessionMeta {
     pub assistant_type: String,
@@ -8519,7 +8514,7 @@ pub(crate) struct SearchableSessionMeta {
     pub source_kind: String,
     pub source_dir_key: Option<String>,
     pub parent_session_id: Option<String>,
-    pub transcript_path: Option<String>,
+    pub transcripts: SessionTranscripts,
     pub session_name: Option<String>,
     pub cwd: Option<String>,
     pub agent_nickname: Option<String>,
@@ -8551,7 +8546,7 @@ pub(crate) fn list_all_searchable_sessions(
         .prepare(
             "SELECT assistant_type, session_id, source_kind, source_dir_key,
                     parent_session_id, transcript_path, session_name, cwd,
-                    agent_nickname, model, date, timestamp
+                    agent_nickname, model, date, timestamp, turn_no
              FROM usage_entries
              ORDER BY timestamp ASC, id ASC",
         )
@@ -8586,6 +8581,8 @@ pub(crate) fn list_all_searchable_sessions(
         let date: String = row.get(10).map_err(|e| e.to_string())?;
         let timestamp: String = row.get(11).map_err(|e| e.to_string())?;
 
+        let turn_no = row.get::<_, u32>(12).unwrap_or_default();
+
         let key = SearchableSessionKey {
             assistant_type: assistant_type.clone(),
             source_kind: source_kind.clone(),
@@ -8595,9 +8592,9 @@ pub(crate) fn list_all_searchable_sessions(
         };
 
         if let Some(existing) = map.get_mut(&key) {
-            if existing.transcript_path.is_none() && transcript_path.is_some() {
-                existing.transcript_path = transcript_path;
-            }
+            existing
+                .transcripts
+                .observe(&assistant_type, transcript_path.as_deref(), turn_no);
             if session_name.is_some() {
                 existing.session_name = session_name;
             }
@@ -8613,6 +8610,8 @@ pub(crate) fn list_all_searchable_sessions(
             existing.date = date;
             existing.last_timestamp = timestamp;
         } else {
+            let mut transcripts = SessionTranscripts::default();
+            transcripts.observe(&assistant_type, transcript_path.as_deref(), turn_no);
             map.insert(
                 key,
                 SearchableSessionMeta {
@@ -8621,7 +8620,7 @@ pub(crate) fn list_all_searchable_sessions(
                     source_kind,
                     source_dir_key,
                     parent_session_id,
-                    transcript_path,
+                    transcripts,
                     session_name,
                     cwd,
                     agent_nickname,
@@ -9358,7 +9357,8 @@ pub fn rollback_usage_import_batch(
         };
         for stem in rolled_back_stems {
             tx.execute(
-                "DELETE FROM sync_state WHERE filename LIKE ? ESCAPE '\\'",
+                "DELETE FROM sync_state WHERE filename LIKE ?1 ESCAPE '\\'
+                    OR filename LIKE (?1 || '.zst') ESCAPE '\\'",
                 params![format!("codex:%{}.jsonl", escape_like_pattern(&stem))],
             )
             .map_err(|e| format!("清除 Codex 同步狀態失敗: {e}"))?;
@@ -9561,6 +9561,7 @@ pub struct SessionLookup {
 /// prevents callers from accidentally mixing assistant, source, or directory
 /// identity between queries.
 pub struct SessionData {
+    pub(crate) transcripts: SessionTranscripts,
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub turn_stats: HashMap<u32, (TokenStats, String)>,
@@ -9593,7 +9594,31 @@ impl SessionLookup {
     ) -> Result<SessionData, String> {
         let source_kind = Some(self.source_kind.as_str());
         let source_dir_key = self.source_dir_key.as_deref();
+        // Resolve an unfiltered Codex lookup to the same parent as the chosen
+        // session. Do not join a standalone session to a colliding subagent.
+        let parent_scope = if self.assistant_type == "codex" {
+            self.parent_session_id
+                .as_deref()
+                .map_or(ParentSessionScope::RootOnly, ParentSessionScope::ChildOf)
+        } else {
+            parent_scope
+        };
+        let mut transcripts = SessionTranscripts::default();
+        let turn_stats = load_session_turn_stats(
+            conn,
+            &self.assistant_type,
+            session_id,
+            source_kind,
+            source_dir_key,
+            parent_scope,
+            &mut transcripts,
+        )?;
+        if transcripts.files.is_empty() {
+            transcripts.observe(&self.assistant_type, self.transcript_path.as_deref(), 0);
+        }
         Ok(SessionData {
+            transcripts,
+            turn_stats,
             cwd: get_session_cwd_in_parent_scope(
                 conn,
                 &self.assistant_type,
@@ -9603,14 +9628,6 @@ impl SessionLookup {
                 parent_scope,
             )?,
             model: get_session_model_in_parent_scope(
-                conn,
-                &self.assistant_type,
-                session_id,
-                source_kind,
-                source_dir_key,
-                parent_scope,
-            )?,
-            turn_stats: get_session_turns_token_stats_in_parent_scope(
                 conn,
                 &self.assistant_type,
                 session_id,
@@ -10205,7 +10222,27 @@ pub fn get_session_turns_token_stats_in_parent_scope(
     source_dir_key: Option<&str>,
     parent_scope: ParentSessionScope<'_>,
 ) -> Result<HashMap<u32, (TokenStats, String)>, String> {
-    let mut map: HashMap<u32, (TokenStats, String)> = HashMap::new();
+    load_session_turn_stats(
+        conn,
+        assistant,
+        session_id,
+        source_kind,
+        source_dir_key,
+        parent_scope,
+        &mut SessionTranscripts::default(),
+    )
+}
+
+fn load_session_turn_stats(
+    conn: &rusqlite::Connection,
+    assistant: &str,
+    session_id: &str,
+    source_kind: Option<&str>,
+    source_dir_key: Option<&str>,
+    parent_scope: ParentSessionScope<'_>,
+    transcripts: &mut SessionTranscripts,
+) -> Result<HashMap<u32, (TokenStats, String)>, String> {
+    let mut segments: Vec<HashMap<u32, (TokenStats, String)>> = vec![HashMap::new()];
     // None means source_dir_key IS NULL (non-App rows only), not "any source".
     // The legacy `source_kind = None` path MUST resolve a single
     // `source_kind` via `resolve_session_query_scope` (which also honours
@@ -10226,11 +10263,11 @@ pub fn get_session_turns_token_stats_in_parent_scope(
         parent_scope,
     )?
     else {
-        return Ok(map);
+        return Ok(HashMap::new());
     };
 
     let mut sql = String::from(
-        "SELECT turn_no, delta_input, delta_output, delta_cache_read, delta_cache_write, delta_cache_write_5m, delta_cache_write_1h, delta_reasoning, delta_total, model
+        "SELECT turn_no, delta_input, delta_output, delta_cache_read, delta_cache_write, delta_cache_write_5m, delta_cache_write_1h, delta_reasoning, delta_total, model, transcript_path
          FROM usage_entries
          WHERE assistant_type = ? AND session_id = ? AND source_kind = ?",
     );
@@ -10246,23 +10283,38 @@ pub fn get_session_turns_token_stats_in_parent_scope(
         sql.push_str(" AND source_dir_key IS NULL");
     }
     parent_scope.push_filter(&mut sql, &mut params_vec);
-    // Order by turn_no first so the per-turn map mirrors natural turn order.
-    // Within the same turn_no, prefer main agent rows
-    // (`(parent_session_id IS NULL) DESC` puts NULL/main rows ahead of
-    // NOT NULL/subagent rows) so turn stats never mix main and subagent
-    // synthetic rows; then `source_kind ASC` (deterministic) and finally
-    // `id ASC` as the stable final tie-breaker. After resolving the
-    // source_kind above, every row in the result set already comes from
-    // the same source, so this ORDER BY only matters for tie-breaks
-    // within that source.
-    sql.push_str(
-        " ORDER BY turn_no ASC, (parent_session_id IS NULL) DESC, source_kind ASC, id ASC",
-    );
+    if assistant == "codex" {
+        // Match list_all_searchable_sessions, even when older archives arrive last.
+        sql.push_str(" ORDER BY timestamp ASC, id ASC");
+    } else {
+        // Order by turn_no first so the per-turn map mirrors natural turn order.
+        // Within the same turn_no, prefer main agent rows
+        // (`(parent_session_id IS NULL) DESC` puts NULL/main rows ahead of
+        // NOT NULL/subagent rows) so turn stats never mix main and subagent
+        // synthetic rows; then `source_kind ASC` (deterministic) and finally
+        // `id ASC` as the stable final tie-breaker. After resolving the
+        // source_kind above, every row in the result set already comes from
+        // the same source, so this ORDER BY only matters for tie-breaks
+        // within that source.
+        sql.push_str(
+            " ORDER BY turn_no ASC, (parent_session_id IS NULL) DESC, source_kind ASC, id ASC",
+        );
+    }
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt
         .query(rusqlite::params_from_iter(params_vec))
         .map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let segment = if assistant == "codex" {
+            let path = non_empty_trimmed(row.get(10).map_err(|e| e.to_string())?);
+            transcripts.observe(assistant, path.as_deref(), row.get(0).unwrap_or_default())
+        } else {
+            0
+        };
+        if segment == segments.len() {
+            segments.push(HashMap::new());
+        }
+        let map = &mut segments[segment];
         if let (Ok(turn_no), Ok(delta_input), Ok(delta_output), Ok(delta_total)) = (
             row.get::<_, i64>(0),
             row.get::<_, Option<i64>>(1),
@@ -10339,7 +10391,16 @@ pub fn get_session_turns_token_stats_in_parent_scope(
             }
         }
     }
-    Ok(map)
+    if segments.len() == 1 {
+        return Ok(segments.pop().unwrap());
+    }
+    let mut combined = HashMap::new();
+    for ((_, offset), stats) in transcripts.with_offsets().zip(segments) {
+        for (turn, value) in stats {
+            combined.insert(offset.saturating_add(turn), value);
+        }
+    }
+    Ok(combined)
 }
 
 pub fn get_available_months(
@@ -12841,6 +12902,188 @@ mod tests {
     }
 
     #[test]
+    fn codex_zstd_rollout_survives_archiving_and_plain_copy_without_double_counting() {
+        let root = temp_jsonl_path("codex-zstd").with_extension("");
+        let sessions = root.join("sessions/2026/12/01");
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let plain = sessions.join("rollout-test.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let archived = archive.join("rollout-test.jsonl.zst");
+        let content = format!(
+            "{}\n{}\n",
+            codex_session_meta("test"),
+            codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200)
+        );
+        fs::write(
+            &compressed,
+            zstd::encode_all(content.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let mut check = |path: &Path| {
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            let (rows, tokens, stored_path): (u64, u64, String) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(delta_total), 0), COALESCE(MAX(transcript_path), '')
+                 FROM usage_entries WHERE assistant_type = 'codex'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!((rows, tokens), (1, 1200));
+            assert_eq!(Path::new(&stored_path), path);
+        };
+        check(&compressed);
+        fs::rename(&compressed, &archived).unwrap();
+        check(&archived);
+        fs::write(&plain, &content).unwrap();
+        check(&plain);
+        fs::remove_file(&plain).unwrap();
+        check(&archived);
+        check(&archived);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_only_codex_transcript(conn: &Connection, expected: &Path) {
+        let paths = distinct_transcripts(conn, "codex");
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(Path::new(&paths[0]), expected);
+    }
+
+    #[test]
+    fn codex_zstd_duplicates_choose_turn_coverage_and_recheck_changed_copies() {
+        let root = temp_jsonl_path("codex-zstd-copies").with_extension("");
+        let active = root.join("sessions/rollout-demo.jsonl.zst");
+        let archive = root.join("archived_sessions/rollout-demo.jsonl.zst");
+        fs::create_dir_all(active.parent().unwrap()).unwrap();
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let first = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        let second = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+        let third = codex_token_count_event("2026-12-01T10:02:00Z", 1700, 600, 300);
+        let full = format!("{first}\n{second}\n");
+        let packed = zstd::encode_all(full.as_bytes(), 3).unwrap();
+        // Many small valid frames make the one-turn copy larger on disk.
+        let mut older = zstd::encode_all(format!("{first}\n").as_bytes(), 1).unwrap();
+        let blank = zstd::encode_all(b"\n".as_slice(), 1).unwrap();
+        while older.len() <= packed.len() {
+            older.extend_from_slice(&blank);
+        }
+        fs::write(&archive, &packed).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let mut check = |path: &Path, turns, tokens| {
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            assert_eq!(count_agent_rows(&conn, "codex"), turns);
+            assert_eq!(sum_agent_delta_total(&conn, "codex"), tokens);
+            assert_only_codex_transcript(&conn, path);
+            let changes = |db: &Connection| {
+                db.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let before = changes(&conn);
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            assert_eq!(changes(&conn), before, "unchanged copies must be skipped");
+        };
+        check(&archive, 2, 1750);
+        fs::write(&active, older).unwrap();
+        check(&archive, 2, 1750);
+        let plain = active.with_extension("");
+        fs::write(&plain, format!("{first}\n")).unwrap();
+        check(&archive, 2, 1750);
+        fs::write(&plain, &full).unwrap();
+        check(&plain, 2, 1750);
+        let extended = zstd::encode_all(format!("{full}{third}\n").as_bytes(), 1).unwrap();
+        fs::write(&active, extended).unwrap();
+        check(&active, 3, 2000);
+        fs::remove_file(&active).unwrap();
+        fs::remove_file(&archive).unwrap();
+        // The remaining plain file is a strict prefix of the last archive.
+        check(&active, 3, 2000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_zstd_recovers_after_syncing_an_empty_or_partial_plain_file() {
+        let meta = codex_session_meta("demo");
+        let first = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        let next = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+        let full = zstd::encode_all(format!("{meta}\n{first}\n{next}\n").as_bytes(), 1).unwrap();
+        for content in [String::new(), meta.clone(), format!("{meta}\n{first}\n{{")] {
+            let root = temp_jsonl_path("codex-zstd-empty").with_extension("");
+            let plain = root.join("sessions/rollout-demo.jsonl");
+            fs::create_dir_all(plain.parent().unwrap()).unwrap();
+            fs::write(&plain, content).unwrap();
+            let mut conn = Connection::open_in_memory().unwrap();
+            init_db(&conn).unwrap();
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            let packed = plain.with_extension("jsonl.zst");
+            fs::write(&packed, &full).unwrap();
+            for _ in 0..2 {
+                sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+                assert_eq!(count_agent_rows(&conn, "codex"), 2);
+                assert_eq!(sum_agent_delta_total(&conn, "codex"), 1750);
+                assert_only_codex_transcript(&conn, &packed);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn codex_zstd_incomplete_frame_or_json_never_replaces_stored_turns() {
+        let root = temp_jsonl_path("codex-damaged").with_extension("");
+        let archive = root.join("archived_sessions/rollout-demo.jsonl.zst");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let event = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        let next = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+        let first = zstd::encode_all(format!("{event}\n").as_bytes(), 1).unwrap();
+        let last = zstd::encode_all(format!("{next}\n").as_bytes(), 1).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let mut sync = |data: &[u8]| {
+            fs::write(&archive, data).unwrap();
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(delta_total), 0) FROM usage_entries
+                 WHERE assistant_type='codex' AND session_id='demo'",
+                [],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .unwrap()
+        };
+        let frames = [first.as_slice(), last.as_slice()].concat();
+        assert_eq!(sync(&frames[..frames.len() - 1]), (0, 0));
+        assert_eq!(sync(&frames), (2, 1750));
+        let malformed = zstd::encode_all(format!("{event}\n{{").as_bytes(), 1).unwrap();
+        // Even a whole missing frame leaves a syntactically valid stream.
+        for bad in [
+            b"invalid zstd".as_slice(),
+            &malformed,
+            &frames[..frames.len() - 1],
+            &first,
+        ] {
+            assert_eq!(sync(bad), (2, 1750));
+            assert!(crate::session_details::parse_session_timeline_files(
+                "codex",
+                "codex-cli",
+                &[crate::session_files::SessionFile {
+                    path: archive.clone(),
+                    turn_offset: 0,
+                    last_turn: 2
+                }],
+                &HashMap::new(),
+                None,
+                None,
+                None,
+            )
+            .is_err());
+        }
+        // A correction with different content is not a truncated prefix.
+        assert_eq!(sync(&last), (1, 1750));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn codex_rollout_identity_follows_the_transcript_file_name() {
         assert_eq!(
             codex_rollout_identity(
@@ -12873,8 +13116,20 @@ mod tests {
             codex_rollout_identity(r"C:\Users\u\.codex\archived_sessions\history.jsonl"),
             None
         );
-        // Only `.jsonl` rollouts exist, so an unrelated file that happens to
-        // carry the same stem must not share the identity of the real rollout.
+        assert_eq!(
+            codex_rollout_identity(r"C:\archive\rollout-g.JSONL.ZST"),
+            codex_rollout_identity("rollout-g.jsonl")
+        );
+        for name in [
+            "rollout-g.zst",
+            "rollout-g.txt.zst",
+            "rollout-g.jsonl.zst.zst",
+            "notes.jsonl.zst",
+            "rollout-g.jsonl.gz",
+        ] {
+            assert_eq!(codex_rollout_identity(name), None);
+        }
+        // Unrelated files must not share the identity of the real rollout.
         assert_eq!(
             codex_rollout_identity("/tmp/.codex/uploads/rollout-2026-09-11T00-06-46-abc.txt"),
             None
@@ -13748,7 +14003,8 @@ mod tests {
 
         conn.execute(
             "INSERT INTO sync_state (filename, last_synced_size, last_synced_time)
-             VALUES ('codex:sessions/2026/09/11/rollout-2026-09-11T00-06-46-rolled.jsonl', 10, 0)",
+             VALUES ('codex:sessions/2026/09/11/rollout-2026-09-11T00-06-46-rolled.jsonl', 10, 0),
+                    ('codex:archived_sessions/rollout-2026-09-11T00-06-46-rolled.jsonl.zst', 9, 0)",
             [],
         )
         .unwrap();
@@ -13765,7 +14021,7 @@ mod tests {
 
         let rolled_back_state: u64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE filename LIKE '%rolled.jsonl'",
+                "SELECT COUNT(*) FROM sync_state WHERE filename LIKE '%rolled.jsonl%'",
                 [],
                 |row| row.get(0),
             )

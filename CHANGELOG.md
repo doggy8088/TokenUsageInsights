@@ -9,6 +9,9 @@
 - 補上 [Claude Opus 5.6、Opus 5.6 Fast 與 Sonnet 5.6](https://platform.claude.com/docs/en/about-claude/pricing) 的價格，避免誤用 Claude 5 的費率。快取讀取按各模式輸入單價的 5% 估算。
 - 校正 [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) 費率。輸入含快取讀取合計超過 272,000 個 Token 時，整筆請求套用長上下文費率。`gpt-5.6` 和專案原有的兩個 Daybreak Blue 別名沿用相同規則。每日定價檢查也能讀取官方文件的 `>272K` 寫法（[#88](https://github.com/doggy8088/TokenUsageInsights/issues/88)）。
 - 修正 `config.yaml` 的模型別名比對。同一模型有多個計價分段或部署時，`5.6-sol` 這類能唯一識別模型的簡稱仍可使用。
+- 修正 Codex 將歷史紀錄壓縮為 `.jsonl.zst` 後首次同步漏算用量的問題。同名副本只計一次，優先採用有效回合最多的版本。後補的壓縮檔不再被空白原檔遮蔽（#91、#93）。
+- 壓縮紀錄損毀或只剩已入帳回合的前段時，保留原有用量和搜尋索引。時間軸無法完整還原時會顯示提示。
+- 修正同一個 Codex 會話分成多份紀錄時，搜尋與時間軸只能看到其中一段、報表回合數偏低的問題。匯出保留各檔案的原始回合編號。
 
 ### 資料影響
 

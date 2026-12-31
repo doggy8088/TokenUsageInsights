@@ -285,6 +285,8 @@ $env:VSCODE_USER_DATA_DIR = "C:\path\to\vscode-user-data"; & "$HOME\bin\token-us
 ~/.codex/archived_sessions
 ```
 
+看板可直接讀取兩個目錄中的 `.jsonl` 和 Zstandard 壓縮檔 `.jsonl.zst`。同一份 rollout 有多個副本時，只計入有效回合最多的一份。回合數相同時，優先使用可完整解析的原檔。同一個會話的各個分段都能在時間軸和搜尋結果中查到。
+
 使用方式：
 
 1. 先正常使用 Codex Desktop 或 Codex CLI 產生至少一個 Session。

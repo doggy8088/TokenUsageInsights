@@ -284,6 +284,8 @@ $env:VSCODE_USER_DATA_DIR = "C:\path\to\vscode-user-data"; & "$HOME\bin\token-us
 ~/.codex/archived_sessions
 ```
 
+두 디렉터리에서 일반 `.jsonl` 파일과 Zstandard로 압축한 `.jsonl.zst` 파일을 직접 읽습니다. 같은 rollout의 사본이 여러 개이면 유효한 턴이 가장 많은 사본 하나만 집계합니다. 턴 수가 같으면 끝까지 읽을 수 있는 비압축 파일을 우선합니다. 같은 세션의 모든 구간이 타임라인과 검색에 포함됩니다.
+
 사용 방법:
 
 1. Codex Desktop 또는 Codex CLI를 평소처럼 사용하여 Session을 하나 이상 만듭니다.

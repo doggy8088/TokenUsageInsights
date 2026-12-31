@@ -551,6 +551,42 @@ fn resolve_hook_transcript(
     })
 }
 
+pub(crate) struct SessionFile {
+    pub(crate) path: PathBuf,
+    pub(crate) turn_offset: u32,
+    pub(crate) last_turn: u32,
+}
+
+/// Apply the same root and source validation to every continuation. Some
+/// sources derive their own path even when there is none in the database.
+pub(crate) fn resolve_session_files(
+    assistant: &str,
+    session_id: &str,
+    transcripts: &db::SessionTranscripts,
+    source_kind: &str,
+    context: SessionFileResolutionContext<'_>,
+) -> Result<Vec<SessionFile>, SessionFileError> {
+    let resolve =
+        |path| resolve_session_file_path(assistant, session_id, path, source_kind, context);
+    if transcripts.files.is_empty() {
+        return Ok(vec![SessionFile {
+            path: resolve(None)?,
+            turn_offset: 0,
+            last_turn: 0,
+        }]);
+    }
+    transcripts
+        .with_offsets()
+        .map(|(file, turn_offset)| {
+            Ok(SessionFile {
+                path: resolve(Some(&file.path))?,
+                turn_offset,
+                last_turn: file.last_turn,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_session_file_path(
     assistant: &str,
     session_id: &str,
