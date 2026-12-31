@@ -558,4 +558,100 @@ async fn check_codex_segments(
     fs::write(&earlier, &packed).unwrap();
     get("sync").await;
     assert_eq!(get("session/split").await["metadata"]["total_tokens"], 320);
+
+    // Issue #95: a deleted segment leaves a gap instead of hiding the others.
+    let prompts = |details: &Value| {
+        details["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| {
+                let data = &item["event_data"];
+                if data["status_type"] == "segment_missing" {
+                    return Some(("missing".to_string(), 0));
+                }
+                Some((
+                    data["prompt"].as_str()?.to_string(),
+                    data["turn_no"].as_u64()?,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |items: &[(&str, u64)]| {
+        items
+            .iter()
+            .map(|(text, turn)| (text.to_string(), *turn))
+            .collect::<Vec<_>>()
+    };
+    let later_content = fs::read_to_string(&later).unwrap();
+    fs::remove_file(&earlier).unwrap();
+    let appended = json!({"timestamp":"2026-09-12T12:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"thirdneedle"}});
+    fs::write(&later, format!("{later_content}{appended}\n")).unwrap();
+    // Repeat to prove that reindexing with a gap is stable.
+    for _ in 0..2 {
+        get("sync").await;
+        let details = get("session/split").await;
+        assert_eq!(
+            prompts(&details),
+            expected(&[("missing", 0), ("updatedneedle", 2), ("thirdneedle", 3)])
+        );
+        assert_eq!(details["metadata"]["total_tokens"], 320);
+        for term in ["updatedneedle", "thirdneedle"] {
+            let result = get(&format!("search?q={term}")).await;
+            assert_eq!(result["total_matches"], 1);
+            let position = result["results"][0]["item_index"].as_u64().unwrap() as usize;
+            assert_eq!(details["timeline"][position]["event_data"]["prompt"], term);
+        }
+        // The lost segment stays searchable but has no row to jump to.
+        let result = get("search?q=firstneedle").await;
+        assert_eq!(result["total_matches"], 1);
+        assert_eq!(result["results"][0]["item_index"], Value::Null);
+    }
+    for (term, matches, unavailable) in [("updatedneedle", 1, 0), ("firstneedle", 0, 1)] {
+        let daily = get(&format!("usage/2026-09-12/session-search?q={term}")).await;
+        assert_eq!(daily["matches"].as_array().unwrap().len(), matches);
+        assert_eq!(daily["unavailable_sessions"], unavailable);
+    }
+
+    // The gap follows the segment order, wherever the missing file was.
+    fs::write(&earlier, &packed).unwrap();
+    fs::remove_file(&later).unwrap();
+    get("sync").await;
+    assert_eq!(
+        prompts(&get("session/split").await),
+        expected(&[("firstneedle", 1), ("missing", 0)])
+    );
+
+    // With every segment gone the reason is explicit and the index survives.
+    fs::remove_file(&earlier).unwrap();
+    get("sync").await;
+    let gone = client
+        .get(format!("{}/api/codex/session/split", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        gone.json::<Value>().await.unwrap()["reason"],
+        "file_missing"
+    );
+    for term in ["firstneedle", "updatedneedle", "thirdneedle"] {
+        assert_eq!(get(&format!("search?q={term}")).await["total_matches"], 1);
+    }
+
+    // Restoring the files brings back every row and its search position.
+    fs::write(&earlier, &packed).unwrap();
+    fs::write(&later, format!("{later_content}{appended}\n")).unwrap();
+    get("sync").await;
+    let details = get("session/split").await;
+    assert_eq!(
+        prompts(&details),
+        expected(&[("firstneedle", 1), ("updatedneedle", 2), ("thirdneedle", 3)])
+    );
+    for term in ["firstneedle", "updatedneedle", "thirdneedle"] {
+        let result = get(&format!("search?q={term}")).await;
+        assert_eq!(result["total_matches"], 1);
+        let position = result["results"][0]["item_index"].as_u64().unwrap() as usize;
+        assert_eq!(details["timeline"][position]["event_data"]["prompt"], term);
+    }
 }

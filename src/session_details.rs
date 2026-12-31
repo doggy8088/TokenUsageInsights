@@ -57,6 +57,23 @@ impl From<SessionFileError> for SessionDetailsError {
     }
 }
 
+/// Marks where the content of lost segments would be. Search indexing parses
+/// the same timeline, so the marker also keeps its item positions aligned.
+fn push_missing_segment(timeline: &mut Vec<TimelineItem>) {
+    const STATUS_TYPE: &str = "segment_missing";
+    if matches!(
+        timeline.last(),
+        Some(TimelineItem::SystemStatus { status_type, .. }) if status_type == STATUS_TYPE
+    ) {
+        return;
+    }
+    timeline.push(TimelineItem::SystemStatus {
+        timestamp: String::new(),
+        status_type: STATUS_TYPE.to_string(),
+        message: "找不到這一段對話的紀錄檔 (Session Segment Missing)".to_string(),
+    });
+}
+
 pub(crate) fn parse_session_timeline_files(
     assistant: &str,
     source_kind: &str,
@@ -68,23 +85,26 @@ pub(crate) fn parse_session_timeline_files(
 ) -> SessionTimelineResult {
     let mut timeline = Vec::new();
     let mut metadata = HashMap::new();
-    let Some(first) = files.first() else {
+    let Some(filepath) = files.iter().find_map(|file| file.path.as_deref()) else {
         return Err(SessionDetailsError::new(
             StatusCode::NOT_FOUND,
             "找不到會話日誌檔案。",
         ));
     };
-    let filepath = &first.path;
 
     if assistant == "codex" {
         for file in files {
-            let input = File::open(&file.path).map_err(|error| {
+            let Some(path) = &file.path else {
+                push_missing_segment(&mut timeline);
+                continue;
+            };
+            let input = File::open(path).map_err(|error| {
                 SessionDetailsError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("開啟 Codex 紀錄失敗: {error}"),
                 )
             })?;
-            crate::codex_rollout::reader(&file.path, BufReader::new(input))
+            crate::codex_rollout::reader(path, BufReader::new(input))
                 .and_then(|reader| {
                     parse_codex_timeline(
                         reader,
@@ -407,7 +427,11 @@ pub(crate) fn load_session_details(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if files.iter().any(|file| !file.path.exists()) {
+    if files
+        .iter()
+        .filter_map(|file| file.path.as_ref())
+        .any(|path| !path.exists())
+    {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -861,7 +885,7 @@ mod tests {
             "copilot",
             "copilot-cli",
             &[SessionFile {
-                path: resolved,
+                path: Some(resolved),
                 turn_offset: 0,
                 last_turn: 0,
             }],

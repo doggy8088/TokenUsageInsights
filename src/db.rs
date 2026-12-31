@@ -13067,7 +13067,7 @@ mod tests {
                 "codex",
                 "codex-cli",
                 &[crate::session_files::SessionFile {
-                    path: archive.clone(),
+                    path: Some(archive.clone()),
                     turn_offset: 0,
                     last_turn: 2
                 }],

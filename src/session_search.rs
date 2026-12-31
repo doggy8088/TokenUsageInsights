@@ -141,7 +141,7 @@ pub(crate) fn search_user_prompts(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(files) if files.iter().all(|file| file.path.exists()) => files,
+            Ok(files) if resolved_files_exist(&files) => files,
             _ => {
                 unavailable_sessions += 1;
                 continue;
@@ -164,6 +164,7 @@ pub(crate) fn search_user_prompts(
             }
         };
 
+        let has_missing_segment = files.iter().any(|file| file.path.is_none());
         if timeline_matches_user_prompt(&timeline, normalized_query) {
             matches.push(SessionSearchMatch {
                 session_id: session.session_id,
@@ -172,6 +173,9 @@ pub(crate) fn search_user_prompts(
                 source_dir_key: session.source_dir_key,
                 parent_session_id: session.parent_session_id,
             });
+        } else if has_missing_segment {
+            // The query may still match the part that can no longer be read.
+            unavailable_sessions += 1;
         }
     }
 
@@ -191,7 +195,16 @@ pub(crate) fn search_user_prompts(
     })
 }
 
+fn resolved_files_exist(files: &[SessionFile]) -> bool {
+    files
+        .iter()
+        .filter_map(|file| file.path.as_ref())
+        .all(|path| path.exists())
+}
+
 pub(crate) const SEARCH_INDEX_VERSION: i64 = 1;
+/// Stored position of a document whose segment is gone from the timeline.
+const DETACHED_ITEM_INDEX: i64 = -1;
 const MAX_PROMPT_CHARS: usize = 32_768;
 const MAX_REPLY_CHARS: usize = 32_768;
 const MAX_TOOL_REQUEST_CHARS: usize = 16_384;
@@ -247,7 +260,8 @@ pub(crate) struct GlobalSearchHit {
     pub date: String,
     pub timestamp: String,
     pub turn_no: u32,
-    pub item_index: usize,
+    /// `None` when the timeline no longer contains this item.
+    pub item_index: Option<usize>,
     pub content_kind: String,
     pub tool_name: Option<String>,
     pub snippet: String,
@@ -371,31 +385,87 @@ fn session_file_signature(
     session: &db::SearchableSessionMeta,
     files: &[SessionFile],
 ) -> Option<(i64, i64)> {
-    let first = files.first()?;
     // Preserve the existing cache for sessions that only have a live JSONL.
-    if session.assistant_type != "codex"
-        || (files.len() == 1 && !crate::codex_rollout::is_compressed(&first.path))
+    if let [SessionFile {
+        path: Some(path), ..
+    }] = files
     {
-        return compute_file_signature(&session.source_kind, &first.path);
+        if session.assistant_type != "codex" || !crate::codex_rollout::is_compressed(path) {
+            return compute_file_signature(&session.source_kind, path);
+        }
     }
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     let mut size = 0u64;
     for file in files {
-        let metadata = fs::metadata(&file.path).ok()?;
-        size = size.saturating_add(metadata.len());
-        (
-            &file.path,
-            file.last_turn,
-            metadata.len(),
-            db::file_modified_nanos(&metadata),
-        )
-            .hash(&mut hash);
+        (&file.path, file.last_turn).hash(&mut hash);
+        if let Some(path) = &file.path {
+            let metadata = fs::metadata(path).ok()?;
+            size = size.saturating_add(metadata.len());
+            (metadata.len(), db::file_modified_nanos(&metadata)).hash(&mut hash);
+        }
     }
     Some((
         size.min(i64::MAX as u64) as i64,
         (hash.finish() & i64::MAX as u64) as i64,
     ))
+}
+
+/// Clears the documents that `docs` is about to replace. With a segment missing,
+/// whatever the remaining files no longer produce came from the lost one. Those
+/// documents are kept, but detached so a hit cannot jump to an unrelated item.
+fn remove_replaced_search_documents(
+    tx: &rusqlite::Transaction<'_>,
+    session_key: &str,
+    docs: &[ExtractedSearchDocument],
+    has_missing_segment: bool,
+) -> rusqlite::Result<()> {
+    if !has_missing_segment {
+        tx.execute(
+            "DELETE FROM search_documents WHERE session_key = ?1",
+            params![session_key],
+        )?;
+        return Ok(());
+    }
+
+    let current: HashSet<_> = docs
+        .iter()
+        .map(|doc| {
+            (
+                doc.timestamp.as_str(),
+                doc.content_kind,
+                doc.tool_name.as_deref(),
+                doc.content.as_str(),
+            )
+        })
+        .collect();
+    let mut replaced = Vec::new();
+    let mut stmt = tx.prepare(
+        "SELECT id, timestamp, content_kind, tool_name, content
+         FROM search_documents WHERE session_key = ?1",
+    )?;
+    let mut rows = stmt.query(params![session_key])?;
+    while let Some(row) = rows.next()? {
+        let (timestamp, kind, tool, content): (String, String, Option<String>, String) =
+            (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        if current.contains(&(
+            timestamp.as_str(),
+            kind.as_str(),
+            tool.as_deref(),
+            content.as_str(),
+        )) {
+            replaced.push(row.get::<_, i64>(0)?);
+        }
+    }
+    for id in replaced {
+        tx.execute("DELETE FROM search_documents WHERE id = ?1", params![id])?;
+    }
+    tx.execute(
+        "UPDATE search_documents SET item_index = ?2
+         WHERE session_key = ?1 AND item_index <> ?2",
+        params![session_key, DETACHED_ITEM_INDEX],
+    )?;
+    Ok(())
 }
 
 fn compute_file_signature(source_kind: &str, filepath: &Path) -> Option<(i64, i64)> {
@@ -678,14 +748,17 @@ pub(crate) fn sync_search_index_with_cancel(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(files) if files.iter().all(|file| file.path.exists()) => files,
+            Ok(files) if resolved_files_exist(&files) => files,
             _ => continue,
         };
 
         let Some((file_size, file_mtime)) = session_file_signature(&session, &files) else {
             continue;
         };
-        let file_path_str = files[0].path.to_string_lossy().into_owned();
+        let Some(first_path) = files.iter().find_map(|file| file.path.as_ref()) else {
+            continue;
+        };
+        let file_path_str = first_path.to_string_lossy().into_owned();
 
         if let Some(existing) = existing_map.get(&session_key) {
             if existing.index_version == SEARCH_INDEX_VERSION
@@ -734,9 +807,11 @@ pub(crate) fn sync_search_index_with_cancel(
         let tx = conn
             .transaction()
             .map_err(|e| format!("開啟搜尋索引交易失敗: {e}"))?;
-        tx.execute(
-            "DELETE FROM search_documents WHERE session_key = ?1",
-            params![session_key],
+        remove_replaced_search_documents(
+            &tx,
+            &session_key,
+            &docs,
+            files.iter().any(|file| file.path.is_none()),
         )
         .map_err(|e| format!("清除舊搜尋文件失敗: {e}"))?;
 
@@ -1039,10 +1114,7 @@ pub(crate) fn search_global_content(
             date: row.get(7).map_err(|e| e.to_string())?,
             timestamp: row.get(8).map_err(|e| e.to_string())?,
             turn_no: row.get::<_, i64>(9).map_err(|e| e.to_string()).unwrap_or(0) as u32,
-            item_index: row
-                .get::<_, i64>(10)
-                .map_err(|e| e.to_string())
-                .unwrap_or(0) as usize,
+            item_index: usize::try_from(row.get::<_, i64>(10).unwrap_or(0)).ok(),
             content_kind: row.get(11).map_err(|e| e.to_string())?,
             tool_name: row.get(12).map_err(|e| e.to_string())?,
             snippet,
@@ -1442,6 +1514,40 @@ mod tests {
             response.matches.is_empty(),
             "root 外檔案（各含搜尋詞）不得被讀入或命中"
         );
+
+        // 分段會話只保留通過驗證的分段。root 外的分段不得留下可開啟的路徑。
+        let inside_rollout = codex_root.join("rollout-inside.jsonl");
+        write_codex_rollout(&inside_rollout, "inside codex");
+        let resolve = |paths: &[&std::path::Path]| {
+            let mut transcripts = crate::db::SessionTranscripts::default();
+            for path in paths {
+                transcripts.observe("codex", path.to_str(), 2);
+            }
+            super::resolve_session_files(
+                "codex",
+                "split",
+                &transcripts,
+                "codex-cli",
+                super::SessionFileResolutionContext::default(),
+            )
+        };
+        let files = resolve(&[&outside_rollout, &inside_rollout]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, None);
+        assert_eq!(files[1].path, inside_rollout.canonicalize().ok());
+        assert_eq!(files[1].turn_offset, 2);
+
+        // 全部無法讀取時才回報錯誤，並區分遺失與不允許的路徑。
+        let lost = codex_root.join("rollout-lost.jsonl");
+        let error = resolve(&[&lost]).err().unwrap();
+        assert_eq!(error.status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            error.reason.map(|reason| reason.as_str()),
+            Some("file_missing")
+        );
+        let error = resolve(&[&outside_rollout]).err().unwrap();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.reason.is_none());
     }
 
     #[test]
