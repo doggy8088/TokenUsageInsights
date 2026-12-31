@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=44';
+import i18n from './i18n.js?v=45';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -5140,7 +5140,9 @@ async function openSessionTimeline(session, trigger = document.activeElement, op
       if (request.signal.aborted) return;
       const reasonMessage = {
         no_events_yet: 'drawer_no_events_yet',
-        file_missing: 'drawer_file_missing',
+        file_missing: assistant === 'codex'
+          ? 'drawer_codex_file_missing'
+          : 'drawer_file_missing',
         content_unavailable: assistant === 'codex'
           ? 'drawer_codex_content_unavailable'
           : 'drawer_content_unavailable',
@@ -5294,7 +5296,7 @@ function updateSessionChatView() {
     const match = pattern && row.searchText ? pattern.exec(row.searchText) : null;
     const visible = pattern
       ? Boolean(match)
-      : row.kind === 'message' || (showDetails && preferences[row.kind]);
+      : row.kind === 'message' || row.kind === 'notice' || (showDetails && preferences[row.kind]);
     row.element.hidden = !visible;
     if (!visible) continue;
     visibleCount++;
@@ -5567,6 +5569,13 @@ function createChatDetailRow(kind, label, text, time) {
 }
 
 function createChatSystemRow(data, time) {
+  // 缺口提示不屬於可隱藏的系統訊息，只看對話時也要顯示。
+  if (data.status_type === 'segment_missing') {
+    const notice = chatElement('li', 'chat-row chat-row-detail');
+    notice.append(chatElement('div', 'chat-system-status', t('drawer_codex_segment_missing')));
+    return { kind: 'notice', element: notice };
+  }
+
   const knownMessages = {
     '會話開始 (Session Started)': 'session_started',
     '會話結束 (Session Ended)': 'session_ended',

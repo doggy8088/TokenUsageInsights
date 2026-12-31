@@ -552,13 +552,16 @@ fn resolve_hook_transcript(
 }
 
 pub(crate) struct SessionFile {
-    pub(crate) path: PathBuf,
+    /// `None` when one segment of a session cannot be read. Its slot stays so
+    /// the other segments keep their turn numbers and the gap can be shown.
+    pub(crate) path: Option<PathBuf>,
     pub(crate) turn_offset: u32,
     pub(crate) last_turn: u32,
 }
 
 /// Apply the same root and source validation to every continuation. Some
 /// sources derive their own path even when there is none in the database.
+/// Fails only when no segment can be resolved.
 pub(crate) fn resolve_session_files(
     assistant: &str,
     session_id: &str,
@@ -570,21 +573,30 @@ pub(crate) fn resolve_session_files(
         |path| resolve_session_file_path(assistant, session_id, path, source_kind, context);
     if transcripts.files.is_empty() {
         return Ok(vec![SessionFile {
-            path: resolve(None)?,
+            path: Some(resolve(None)?),
             turn_offset: 0,
             last_turn: 0,
         }]);
     }
-    transcripts
+    let mut first_error = None;
+    let files: Vec<_> = transcripts
         .with_offsets()
-        .map(|(file, turn_offset)| {
-            Ok(SessionFile {
-                path: resolve(Some(&file.path))?,
-                turn_offset,
-                last_turn: file.last_turn,
-            })
+        .map(|(file, turn_offset)| SessionFile {
+            path: match resolve(Some(&file.path)) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    None
+                }
+            },
+            turn_offset,
+            last_turn: file.last_turn,
         })
-        .collect()
+        .collect();
+    match first_error {
+        Some(error) if files.iter().all(|file| file.path.is_none()) => Err(error),
+        _ => Ok(files),
+    }
 }
 
 pub(crate) fn resolve_session_file_path(
@@ -673,10 +685,23 @@ pub(crate) fn resolve_session_file_path(
                     "找不到 Codex 會話日誌檔案路徑。".to_string(),
                 )
             })?;
-            resolve_configured_transcript(Harness::Codex, |root| {
-                resolve_codex_transcript_path(root, path)
-            })
-            .map_err(|error| SessionFileError::new(StatusCode::BAD_REQUEST, error))
+            let roots = config::configured_roots(Harness::Codex)
+                .map_err(|error| SessionFileError::new(StatusCode::BAD_REQUEST, error))?;
+            resolve_in_roots(&roots, |root| resolve_codex_transcript_path(root, path)).map_err(
+                |error| {
+                    // Joining an absolute path ignores the root. A file that does
+                    // exist was rejected by validation and is not reported as lost.
+                    if roots.iter().any(|root| root.join(path).exists()) {
+                        SessionFileError::new(StatusCode::BAD_REQUEST, error)
+                    } else {
+                        SessionFileError::with_reason(
+                            StatusCode::NOT_FOUND,
+                            error,
+                            SessionFileReason::FileMissing,
+                        )
+                    }
+                },
+            )
         }
         "claude" => {
             let path = transcript_path_db.ok_or_else(|| {

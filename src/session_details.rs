@@ -48,6 +48,13 @@ impl SessionDetailsError {
     }
 }
 
+impl SessionDetailsError {
+    /// The files were read, but their content cannot be restored.
+    pub(crate) fn is_content_unavailable(&self) -> bool {
+        self.payload["reason"] == SessionFileReason::ContentUnavailable.as_str()
+    }
+}
+
 impl From<SessionFileError> for SessionDetailsError {
     fn from(error: SessionFileError) -> Self {
         match error.reason {
@@ -55,6 +62,23 @@ impl From<SessionFileError> for SessionDetailsError {
             None => Self::new(error.status, error.error),
         }
     }
+}
+
+/// Marks where the content of lost segments would be. Search indexing parses
+/// the same timeline, so the marker also keeps its item positions aligned.
+fn push_missing_segment(timeline: &mut Vec<TimelineItem>) {
+    const STATUS_TYPE: &str = "segment_missing";
+    if matches!(
+        timeline.last(),
+        Some(TimelineItem::SystemStatus { status_type, .. }) if status_type == STATUS_TYPE
+    ) {
+        return;
+    }
+    timeline.push(TimelineItem::SystemStatus {
+        timestamp: String::new(),
+        status_type: STATUS_TYPE.to_string(),
+        message: "找不到這一段對話的紀錄檔 (Session Segment Missing)".to_string(),
+    });
 }
 
 pub(crate) fn parse_session_timeline_files(
@@ -68,26 +92,34 @@ pub(crate) fn parse_session_timeline_files(
 ) -> SessionTimelineResult {
     let mut timeline = Vec::new();
     let mut metadata = HashMap::new();
-    let Some(first) = files.first() else {
+    let Some(filepath) = files.iter().find_map(|file| file.path.as_deref()) else {
         return Err(SessionDetailsError::new(
             StatusCode::NOT_FOUND,
             "找不到會話日誌檔案。",
         ));
     };
-    let filepath = &first.path;
 
     if assistant == "codex" {
+        let mut shown_turns = 0u32;
         for file in files {
-            let input = File::open(&file.path).map_err(|error| {
+            let Some(path) = &file.path else {
+                push_missing_segment(&mut timeline);
+                // The lost prompts cannot be counted. Its usage count is the
+                // closest estimate and keeps later numbers from repeating.
+                shown_turns = shown_turns.saturating_add(file.last_turn);
+                continue;
+            };
+            let input = File::open(path).map_err(|error| {
                 SessionDetailsError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("開啟 Codex 紀錄失敗: {error}"),
                 )
             })?;
-            crate::codex_rollout::reader(&file.path, BufReader::new(input))
+            shown_turns = crate::codex_rollout::reader(path, BufReader::new(input))
                 .and_then(|reader| {
                     parse_codex_timeline(
                         reader,
+                        shown_turns,
                         file.turn_offset,
                         file.last_turn,
                         db_entries,
@@ -96,6 +128,12 @@ pub(crate) fn parse_session_timeline_files(
                     )
                 })
                 .map_err(|error| {
+                    if !crate::codex_rollout::is_damaged(&error) {
+                        return SessionDetailsError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("讀取 Codex 紀錄失敗: {error}"),
+                        );
+                    }
                     SessionDetailsError::with_reason(
                         StatusCode::NOT_FOUND,
                         format!("無法還原完整的 Codex 時間軸: {error}"),
@@ -407,7 +445,11 @@ pub(crate) fn load_session_details(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if files.iter().any(|file| !file.path.exists()) {
+    if files
+        .iter()
+        .filter_map(|file| file.path.as_ref())
+        .any(|path| !path.exists())
+    {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -544,6 +586,148 @@ mod tests {
     use crate::session_files::resolve_copilot_cli_subagent_events_path;
     use std::{collections::HashMap, fs};
 
+    /// Issue #96: prompts and stored usage advance at different speeds, so the
+    /// visible numbers and the usage lookup must not share one offset.
+    #[test]
+    fn codex_segments_number_turns_continuously_and_keep_their_own_usage() {
+        let dir = std::env::temp_dir().join(format!("codex-turns-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        // Each entry is (prompt, usage events). An empty prompt is a bare reply.
+        let mut hour = 0;
+        let mut segment = |turns: &[(&str, u32)]| {
+            hour += 1;
+            let mut second = 0;
+            let mut lines = String::new();
+            let mut event = |payload: serde_json::Value| {
+                second += 1;
+                let timestamp = format!("2026-09-12T{hour:02}:00:{second:02}.000Z");
+                let line = serde_json::json!({
+                    "timestamp": timestamp, "type": "event_msg", "payload": payload,
+                });
+                lines.push_str(&format!("{line}\n"));
+            };
+            for (prompt, usage) in turns {
+                if !prompt.is_empty() {
+                    event(serde_json::json!({"type":"user_message","message":prompt}));
+                }
+                event(serde_json::json!({
+                    "type":"agent_message","message":format!("re:{prompt}"),
+                }));
+                for _ in 0..*usage {
+                    event(serde_json::json!({
+                        "type":"token_count","info":{"total_token_usage":{"input_tokens":1}},
+                    }));
+                }
+            }
+            let path = dir.join(format!("rollout-{hour}.jsonl"));
+            fs::write(&path, lines).unwrap();
+            Some(path)
+        };
+        // Usage totals equal their stored turn number to make lookups visible.
+        let db_entries: HashMap<u32, (TokenStats, String)> = (1..=9)
+            .map(|turn| {
+                let stats = serde_json::from_value(
+                    serde_json::json!({"input": 0, "output": 0, "total": turn}),
+                )
+                .unwrap();
+                (turn, (stats, "gpt".to_string()))
+            })
+            .collect();
+        let parse = |segments: Vec<(Option<std::path::PathBuf>, u32)>| {
+            let mut turn_offset = 0;
+            let files: Vec<_> = segments
+                .into_iter()
+                .map(|(path, last_turn)| {
+                    let file = SessionFile {
+                        path,
+                        turn_offset,
+                        last_turn,
+                    };
+                    turn_offset += last_turn;
+                    file
+                })
+                .collect();
+            let (timeline, _) = parse_session_timeline_files(
+                "codex",
+                "codex-cli",
+                &files,
+                &db_entries,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            timeline
+                .into_iter()
+                .filter_map(|item| match item {
+                    TimelineItem::AgentReply {
+                        reply,
+                        turn_no,
+                        tokens,
+                        ..
+                    } => Some((reply, turn_no, tokens.map(|stats| stats.total))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let reply = |text: &str, turn: u32, usage| (format!("re:{text}"), turn, usage);
+
+        // Several usage events per prompt used to skip numbers.
+        let busy = segment(&[("a", 3), ("b", 1)]);
+        let next = segment(&[("c", 1), ("d", 1)]);
+        assert_eq!(
+            parse(vec![(busy.clone(), 4), (next.clone(), 2)]),
+            [
+                reply("a", 1, Some(1)),
+                reply("b", 2, Some(2)),
+                reply("c", 3, Some(5)),
+                reply("d", 4, Some(6)),
+            ]
+        );
+        // Interrupted prompts used to repeat numbers and borrow later usage.
+        let interrupted = segment(&[("a", 1), ("b", 0), ("c", 0)]);
+        let after = segment(&[("d", 1), ("e", 1)]);
+        assert_eq!(
+            parse(vec![(interrupted, 1), (after, 2)]),
+            [
+                reply("a", 1, Some(1)),
+                reply("b", 2, None),
+                reply("c", 3, None),
+                reply("d", 4, Some(2)),
+                reply("e", 5, Some(3)),
+            ]
+        );
+        // A rollout that only holds a reply still uses up a number.
+        let bare = segment(&[("", 1)]);
+        assert_eq!(
+            parse(vec![(bare, 1), (next.clone(), 2)]),
+            [
+                reply("", 1, Some(1)),
+                reply("c", 2, Some(2)),
+                reply("d", 3, Some(3)),
+            ]
+        );
+        // Numbers never repeat across a gap, and later usage stays aligned.
+        assert_eq!(
+            parse(vec![(busy, 4), (None, 2), (next, 2)]),
+            [
+                reply("a", 1, Some(1)),
+                reply("b", 2, Some(2)),
+                reply("c", 5, Some(7)),
+                reply("d", 6, Some(8)),
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn unique_suffix() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{}-{nanos}", std::process::id())
+    }
+
     #[test]
     fn chat_metadata_keeps_legacy_prompt_reply_and_tool_fields() {
         let mut timeline = Vec::new();
@@ -633,6 +817,7 @@ mod tests {
         parse_codex_timeline(
             crate::codex_rollout::reader(Path::new("rollout-test.jsonl"), transcript.as_bytes())
                 .unwrap(),
+            0,
             0,
             0,
             &HashMap::new(),
@@ -861,7 +1046,7 @@ mod tests {
             "copilot",
             "copilot-cli",
             &[SessionFile {
-                path: resolved,
+                path: Some(resolved),
                 turn_offset: 0,
                 last_turn: 0,
             }],

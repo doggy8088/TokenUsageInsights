@@ -169,12 +169,34 @@ pub(super) struct CodexSessionParse {
     pub(super) malformed_lines: usize,
 }
 
+#[derive(Debug)]
+pub(super) struct CodexParseError {
+    message: String,
+    /// Reading the unchanged file again cannot succeed.
+    pub(super) damaged: bool,
+}
+
+impl CodexParseError {
+    fn new(context: &str, error: std::io::Error) -> Self {
+        Self {
+            damaged: crate::codex_rollout::is_damaged(&error),
+            message: format!("{context}: {error}"),
+        }
+    }
+}
+
+impl std::fmt::Display for CodexParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 pub(super) fn parse_codex_session_file_with_diagnostics(
     filepath: &Path,
-) -> Result<CodexSessionParse, String> {
-    let file = File::open(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
+) -> Result<CodexSessionParse, CodexParseError> {
+    let file = File::open(filepath).map_err(|error| CodexParseError::new("無法開啟檔案", error))?;
     let mut reader = crate::codex_rollout::reader(filepath, BufReader::new(file))
-        .map_err(|e| format!("無法開啟 Codex 紀錄: {e}"))?;
+        .map_err(|error| CodexParseError::new("無法開啟 Codex 紀錄", error))?;
     let fallback_session_id = filepath
         .file_name()
         .and_then(|name| name.to_str())
@@ -204,7 +226,7 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             && (subagent_path.is_none() || subagent_task_name.is_some());
         let Some(event) = reader
             .next_event(name_selection_done)
-            .map_err(|error| format!("讀取 Codex 紀錄失敗: {error}"))?
+            .map_err(|error| CodexParseError::new("讀取 Codex 紀錄失敗", error))?
         else {
             break;
         };
@@ -841,8 +863,16 @@ mod tests {
             "\n"
         );
         fs::write(&path, zstd::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
-        assert!(parse_codex_session_file_with_diagnostics(&path).is_err());
-        fs::remove_file(path).unwrap();
+        let error = parse_codex_session_file_with_diagnostics(&path)
+            .err()
+            .unwrap();
+        assert!(error.damaged);
+        fs::remove_file(&path).unwrap();
+        // A file that cannot be opened may come back without any change.
+        let error = parse_codex_session_file_with_diagnostics(&path)
+            .err()
+            .unwrap();
+        assert!(!error.damaged);
     }
 
     #[test]

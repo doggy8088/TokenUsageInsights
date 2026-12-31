@@ -472,6 +472,20 @@ async fn check_codex_segments(
                 .unwrap()
         }
     };
+    // A manual sync skips indexing while the background pass is doing it, so
+    // wait on both sides to know that the index covers the latest files.
+    let index_idle = || async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while get("search?q=needle").await["index_status"]["indexing"] == true {
+            assert!(Instant::now() < deadline, "search indexing did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let sync = || async {
+        index_idle().await;
+        get("sync").await;
+        index_idle().await;
+    };
     let segment = |hour: u32, text: &str, input: u64| {
         let ts = format!("2026-09-12T{hour:02}:00:00Z");
         [
@@ -485,11 +499,11 @@ async fn check_codex_segments(
     let earlier =
         remote.join("codex/archived_sessions/rollout-2026-09-12T10-00-00-split.jsonl.zst");
     fs::write(&later, segment(11, "secondneedle", 200)).unwrap();
-    get("sync").await;
+    sync().await;
     assert_eq!(get("search?q=secondneedle").await["total_matches"], 1);
     let packed = zstd::encode_all(segment(10, "firstneedle", 100).as_bytes(), 1).unwrap();
     fs::write(&earlier, &packed).unwrap();
-    get("sync").await;
+    sync().await;
 
     let daily = get("usage/2026-09-12").await;
     assert_eq!(daily["sessions"][0]["max_turn_no"], 2);
@@ -512,7 +526,7 @@ async fn check_codex_segments(
     for second in ["secondneedle", "updatedneedle"] {
         if second == "updatedneedle" {
             fs::write(&later, segment(11, second, 200)).unwrap();
-            get("sync").await;
+            sync().await;
             assert_eq!(get("search?q=secondneedle").await["total_matches"], 0);
         }
         let details = get("session/split").await;
@@ -540,8 +554,36 @@ async fn check_codex_segments(
         }
     }
     // A failed read of one segment must not replace the complete search index.
+    // Issue #97: broken content is read once, not on every pass.
+    let index_signature = || {
+        rusqlite::Connection::open(server.root.join("insights/token_usage_insights.db"))
+            .unwrap()
+            .query_row(
+                "SELECT file_size, file_mtime FROM search_indexed_files WHERE session_id = 'split'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let failures = || {
+        fs::read_to_string(server.root.join("server.log"))
+            .unwrap()
+            .matches("解析 Codex 會話檔案")
+            .count()
+    };
+    let healthy = index_signature();
+    let earlier_failures = failures();
     fs::write(&earlier, &packed[..packed.len() - 1]).unwrap();
-    get("sync").await;
+    sync().await;
+    let damaged = index_signature();
+    assert_ne!(damaged, healthy);
+    for _ in 0..4 {
+        sync().await;
+    }
+    assert_eq!(index_signature(), damaged);
+    // The background pass may also have caught the file halfway through the write.
+    let new_failures = failures() - earlier_failures;
+    assert!((1..=2).contains(&new_failures), "{new_failures} failures");
     let unavailable = client
         .get(format!("{}/api/codex/session/split", server.url))
         .send()
@@ -556,6 +598,102 @@ async fn check_codex_segments(
         assert_eq!(get(&format!("search?q={term}")).await["total_matches"], 1);
     }
     fs::write(&earlier, &packed).unwrap();
-    get("sync").await;
+    sync().await;
     assert_eq!(get("session/split").await["metadata"]["total_tokens"], 320);
+
+    // Issue #95: a deleted segment leaves a gap instead of hiding the others.
+    let prompts = |details: &Value| {
+        details["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| {
+                let data = &item["event_data"];
+                if data["status_type"] == "segment_missing" {
+                    return Some(("missing".to_string(), 0));
+                }
+                Some((
+                    data["prompt"].as_str()?.to_string(),
+                    data["turn_no"].as_u64()?,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |items: &[(&str, u64)]| {
+        items
+            .iter()
+            .map(|(text, turn)| (text.to_string(), *turn))
+            .collect::<Vec<_>>()
+    };
+    let later_content = fs::read_to_string(&later).unwrap();
+    fs::remove_file(&earlier).unwrap();
+    let appended = json!({"timestamp":"2026-09-12T12:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"thirdneedle"}});
+    fs::write(&later, format!("{later_content}{appended}\n")).unwrap();
+    // Repeat to prove that reindexing with a gap is stable.
+    for _ in 0..2 {
+        sync().await;
+        let details = get("session/split").await;
+        assert_eq!(
+            prompts(&details),
+            expected(&[("missing", 0), ("updatedneedle", 2), ("thirdneedle", 3)])
+        );
+        assert_eq!(details["metadata"]["total_tokens"], 320);
+        for term in ["updatedneedle", "thirdneedle"] {
+            let result = get(&format!("search?q={term}")).await;
+            assert_eq!(result["total_matches"], 1);
+            let position = result["results"][0]["item_index"].as_u64().unwrap() as usize;
+            assert_eq!(details["timeline"][position]["event_data"]["prompt"], term);
+        }
+        // The lost segment stays searchable but has no row to jump to.
+        let result = get("search?q=firstneedle").await;
+        assert_eq!(result["total_matches"], 1);
+        assert_eq!(result["results"][0]["item_index"], Value::Null);
+    }
+    for (term, matches, unavailable) in [("updatedneedle", 1, 0), ("firstneedle", 0, 1)] {
+        let daily = get(&format!("usage/2026-09-12/session-search?q={term}")).await;
+        assert_eq!(daily["matches"].as_array().unwrap().len(), matches);
+        assert_eq!(daily["unavailable_sessions"], unavailable);
+    }
+
+    // The gap follows the segment order, wherever the missing file was.
+    fs::write(&earlier, &packed).unwrap();
+    fs::remove_file(&later).unwrap();
+    sync().await;
+    assert_eq!(
+        prompts(&get("session/split").await),
+        expected(&[("firstneedle", 1), ("missing", 0)])
+    );
+
+    // With every segment gone the reason is explicit and the index survives.
+    fs::remove_file(&earlier).unwrap();
+    sync().await;
+    let gone = client
+        .get(format!("{}/api/codex/session/split", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        gone.json::<Value>().await.unwrap()["reason"],
+        "file_missing"
+    );
+    for term in ["firstneedle", "updatedneedle", "thirdneedle"] {
+        assert_eq!(get(&format!("search?q={term}")).await["total_matches"], 1);
+    }
+
+    // Restoring the files brings back every row and its search position.
+    fs::write(&earlier, &packed).unwrap();
+    fs::write(&later, format!("{later_content}{appended}\n")).unwrap();
+    sync().await;
+    let details = get("session/split").await;
+    assert_eq!(
+        prompts(&details),
+        expected(&[("firstneedle", 1), ("updatedneedle", 2), ("thirdneedle", 3)])
+    );
+    for term in ["firstneedle", "updatedneedle", "thirdneedle"] {
+        let result = get(&format!("search?q={term}")).await;
+        assert_eq!(result["total_matches"], 1);
+        let position = result["results"][0]["item_index"].as_u64().unwrap() as usize;
+        assert_eq!(details["timeline"][position]["event_data"]["prompt"], term);
+    }
 }
