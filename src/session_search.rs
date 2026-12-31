@@ -686,6 +686,42 @@ fn load_indexed_files_map(conn: &Connection) -> Result<HashMap<String, IndexedFi
     Ok(map)
 }
 
+/// 記錄會話目前的檔案簽章。檔案沒有變動時，下次同步就不必重新解析。
+fn save_indexed_file(
+    conn: &Connection,
+    session_key: &str,
+    session: &db::SearchableSessionMeta,
+    file_path: &str,
+    file_size: i64,
+    file_mtime: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO search_indexed_files (
+            session_key, assistant_type, session_id, source_kind,
+            source_dir_key, parent_session_id, session_name, cwd,
+            date, last_timestamp, file_path, file_size, file_mtime, index_version
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            session_key,
+            session.assistant_type,
+            session.session_id,
+            session.source_kind,
+            session.source_dir_key.as_deref().unwrap_or(""),
+            session.parent_session_id.as_deref().unwrap_or(""),
+            session.session_name,
+            session.cwd,
+            session.date,
+            session.last_timestamp,
+            file_path,
+            file_size,
+            file_mtime,
+            SEARCH_INDEX_VERSION,
+        ],
+    )
+    .map_err(|e| format!("更新搜尋檔案索引狀態失敗: {e}"))?;
+    Ok(())
+}
+
 /// 依本機對話日誌檔案的 `size` 與 `mtime` 增量更新 SQLite 全文搜尋索引。
 pub(crate) fn sync_search_index_with_cancel(
     conn: &mut Connection,
@@ -790,7 +826,7 @@ pub(crate) fn sync_search_index_with_cancel(
         }
 
         let db_entries = HashMap::new();
-        let Ok((timeline, _)) = parse_session_timeline_files(
+        let (timeline, _) = match parse_session_timeline_files(
             &session.assistant_type,
             &session.source_kind,
             &files,
@@ -798,8 +834,23 @@ pub(crate) fn sync_search_index_with_cancel(
             None,
             session.agent_nickname.as_deref(),
             session.model.as_deref(),
-        ) else {
-            continue;
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                // Remember broken content so it is not decoded again on every
+                // pass. The documents indexed earlier stay searchable.
+                if error.is_content_unavailable() {
+                    save_indexed_file(
+                        conn,
+                        &session_key,
+                        &session,
+                        &file_path_str,
+                        file_size,
+                        file_mtime,
+                    )?;
+                }
+                continue;
+            }
         };
 
         let docs = extract_search_documents(&timeline, &session.date, &session.last_timestamp);
@@ -849,30 +900,14 @@ pub(crate) fn sync_search_index_with_cancel(
             }
         }
 
-        tx.execute(
-            "INSERT OR REPLACE INTO search_indexed_files (
-                session_key, assistant_type, session_id, source_kind,
-                source_dir_key, parent_session_id, session_name, cwd,
-                date, last_timestamp, file_path, file_size, file_mtime, index_version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                session_key,
-                session.assistant_type,
-                session.session_id,
-                session.source_kind,
-                session.source_dir_key.as_deref().unwrap_or(""),
-                session.parent_session_id.as_deref().unwrap_or(""),
-                session.session_name,
-                session.cwd,
-                session.date,
-                session.last_timestamp,
-                file_path_str,
-                file_size,
-                file_mtime,
-                SEARCH_INDEX_VERSION,
-            ],
-        )
-        .map_err(|e| format!("更新搜尋檔案索引狀態失敗: {e}"))?;
+        save_indexed_file(
+            &tx,
+            &session_key,
+            &session,
+            &file_path_str,
+            file_size,
+            file_mtime,
+        )?;
 
         tx.commit()
             .map_err(|e| format!("提交搜尋索引交易失敗: {e}"))?;

@@ -6642,7 +6642,20 @@ fn sync_codex_transcript(
         return Ok(());
     }
 
+    // Keeps the rows and skips the files until one of them changes.
+    let record_incomplete = |conn: &Connection, file: &CodexTranscript| {
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_state
+             (filename, last_synced_size, last_synced_time)
+             VALUES (?, ?, ?)",
+            params![state_key(file), signature, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("記錄未完整的 Codex transcript 同步狀態失敗: {error}"))
+    };
+
     let mut damaged_copy = false;
+    let mut may_recover = false;
     let best = group
         .iter()
         .filter_map(
@@ -6653,6 +6666,7 @@ fn sync_codex_transcript(
                 }
                 Err(error) => {
                     damaged_copy = true;
+                    may_recover |= !error.damaged;
                     eprintln!("解析 Codex 會話檔案 {:?} 失敗: {error}", file.path);
                     None
                 }
@@ -6671,9 +6685,11 @@ fn sync_codex_transcript(
             )
         });
     let Some((transcript, parsed)) = best else {
-        return Ok(());
+        return match group.first() {
+            Some(file) if !may_recover => record_incomplete(conn, file),
+            _ => Ok(()),
+        };
     };
-    let state_key = state_key(transcript);
     let transcript_is_current = stored_paths_for(transcript).is_some();
     let parsed_completely = parsed.malformed_lines == 0;
     let has_archive = group.iter().any(|file| file.compressed);
@@ -6684,17 +6700,10 @@ fn sync_codex_transcript(
             && codex_would_lose_turns(conn, identity, &parsed.entries, damaged_copy, has_archive)
                 .map_err(|error| format!("檢查既有 Codex 回合失敗: {error}"))?)
     {
-        // Keep a retryable cursor without discarding any existing rows.
-        conn.execute(
-            "INSERT OR REPLACE INTO sync_state
-             (filename, last_synced_size, last_synced_time)
-             VALUES (?, ?, ?)",
-            params![state_key, signature, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME],
-        )
-        .map_err(|error| format!("記錄未完整的 Codex transcript 同步狀態失敗: {error}"))?;
-        return Ok(());
+        return record_incomplete(conn, transcript);
     }
 
+    let state_key = state_key(transcript);
     let tx = conn
         .transaction()
         .map_err(|error| format!("Transaction BEGIN 失敗: {error}"))?;
@@ -13080,6 +13089,109 @@ mod tests {
         }
         // A correction with different content is not a truncated prefix.
         assert_eq!(sync(&last), (1, 1750));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #97: content that cannot be decoded is read once per change.
+    #[test]
+    fn codex_zstd_damaged_archive_is_not_read_again_until_it_changes() {
+        let root = temp_jsonl_path("codex-damaged-once").with_extension("");
+        let archive = root.join("sessions/rollout-demo.jsonl.zst");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let event = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        let next = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+        let good = zstd::encode_all(format!("{event}\n{next}\n").as_bytes(), 1).unwrap();
+        // Same length, but no longer a zstd stream.
+        let mut damaged = good.clone();
+        damaged[0] ^= 0xff;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let start = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mut sync = |data: &[u8], seconds: u64| {
+            fs::write(&archive, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&archive)
+                .unwrap()
+                .set_modified(start + std::time::Duration::from_secs(seconds))
+                .unwrap();
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            count_agent_rows(&conn, "codex")
+        };
+        assert_eq!(sync(&damaged, 0), 0);
+        // Good content behind an unchanged signature shows that nothing is read.
+        assert_eq!(sync(&good, 0), 0);
+        assert_eq!(sync(&good, 1), 2);
+        // Later damage keeps the rows, and restoring the original recovers.
+        assert_eq!(sync(&damaged, 2), 2);
+        assert_eq!(sync(&good, 1), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Remembering a damaged archive must not hide a good copy that turns up in
+    /// the other folder, even when the damaged file itself never changes.
+    #[test]
+    fn codex_zstd_good_copy_is_used_next_to_a_remembered_damaged_archive() {
+        for (damaged_dir, good_dir) in [
+            ("sessions", "archived_sessions"),
+            ("archived_sessions", "sessions"),
+        ] {
+            for good_name in ["rollout-demo.jsonl.zst", "rollout-demo.jsonl"] {
+                let root = temp_jsonl_path("codex-damaged-copy").with_extension("");
+                let damaged = root.join(damaged_dir).join("rollout-demo.jsonl.zst");
+                let good = root.join(good_dir).join(good_name);
+                fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+                fs::create_dir_all(good.parent().unwrap()).unwrap();
+                let event = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+                let next = codex_token_count_event("2026-12-01T10:01:00Z", 1500, 600, 250);
+                let plain = format!("{event}\n{next}\n");
+                let packed = zstd::encode_all(plain.as_bytes(), 1).unwrap();
+                fs::write(&damaged, &packed[..packed.len() - 1]).unwrap();
+
+                let mut conn = Connection::open_in_memory().unwrap();
+                init_db(&conn).unwrap();
+                let mut sync = || {
+                    sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+                    count_agent_rows(&conn, "codex")
+                };
+                assert_eq!((sync(), sync()), (0, 0));
+                if good_name.ends_with(".zst") {
+                    fs::write(&good, &packed).unwrap();
+                } else {
+                    fs::write(&good, &plain).unwrap();
+                }
+                assert_eq!(sync(), 2, "{damaged_dir} damaged, good {good:?}");
+                // Losing the good copy again keeps the rows.
+                fs::remove_file(&good).unwrap();
+                assert_eq!((sync(), sync()), (2, 2));
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    /// A denied read can clear up without touching the file, so it is retried.
+    #[cfg(unix)]
+    #[test]
+    fn codex_zstd_unreadable_archive_is_retried_with_the_same_signature() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_jsonl_path("codex-denied").with_extension("");
+        let archive = root.join("sessions/rollout-demo.jsonl.zst");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let event = codex_token_count_event("2026-12-01T10:00:00Z", 1000, 600, 200);
+        fs::write(&archive, zstd::encode_all(event.as_bytes(), 1).unwrap()).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores the mode, which leaves nothing to test.
+        if fs::File::open(&archive).is_err() {
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            assert_eq!(count_agent_rows(&conn, "codex"), 0);
+        }
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(count_agent_rows(&conn, "codex"), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

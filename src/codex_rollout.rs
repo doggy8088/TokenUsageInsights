@@ -23,6 +23,13 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
             .is_some()
 }
 
+/// Broken content fails the same way until the file changes. Errors from the
+/// operating system, such as a lost mount or a denied read, can clear up while
+/// the file stays the same, so only the former may be remembered.
+pub(crate) fn is_damaged(error: &io::Error) -> bool {
+    error.raw_os_error().is_none()
+}
+
 /// Live JSONL can end mid-write. Archives must decode and parse in full before
 /// either usage or the search index can replace a previous snapshot.
 pub(crate) struct Reader {

@@ -48,6 +48,13 @@ impl SessionDetailsError {
     }
 }
 
+impl SessionDetailsError {
+    /// The files were read, but their content cannot be restored.
+    pub(crate) fn is_content_unavailable(&self) -> bool {
+        self.payload["reason"] == SessionFileReason::ContentUnavailable.as_str()
+    }
+}
+
 impl From<SessionFileError> for SessionDetailsError {
     fn from(error: SessionFileError) -> Self {
         match error.reason {
@@ -121,6 +128,12 @@ pub(crate) fn parse_session_timeline_files(
                     )
                 })
                 .map_err(|error| {
+                    if !crate::codex_rollout::is_damaged(&error) {
+                        return SessionDetailsError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("讀取 Codex 紀錄失敗: {error}"),
+                        );
+                    }
                     SessionDetailsError::with_reason(
                         StatusCode::NOT_FOUND,
                         format!("無法還原完整的 Codex 時間軸: {error}"),
