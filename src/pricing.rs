@@ -1940,6 +1940,32 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_2_flash_uses_ollama_rates_instead_of_kimi_k3() {
+        let rules = PreparedPricingRules::from_rules(load_pricing_rules());
+        for model in [
+            "kimi-k3.2-flash",
+            "kimi-k3.2-flash:cloud",
+            "Kimi K3.2 Flash",
+            "ollama/kimi-k3.2-flash:cloud",
+        ] {
+            for (input, output, cached, expected) in [
+                (1_000_000, 0, 0, 0.30),
+                (0, 0, 1_000_000, 0.006),
+                (0, 1_000_000, 0, 1.20),
+                (200_000, 10_000, 700_000, 0.0762),
+            ] {
+                let cost = rules
+                    .calculate_cost(model, input, output, cached, 0, 0)
+                    .unwrap();
+                assert!(
+                    (cost - expected).abs() < 1e-12,
+                    "{model} input={input} output={output} cached={cached}: {cost}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn composer_2_5_speed_tiers_resolve_distinct_pricing_from_csv() {
         let rules = load_pricing_rules();
 

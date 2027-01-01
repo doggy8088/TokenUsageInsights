@@ -7,6 +7,7 @@
 ### 修正
 
 - 補上 [Grok 5 Beta](https://docs.grok.com/developers/grok-5-beta#pricing) 的預估費用。一般輸入與快取讀取合計達 256,000 個 Token 時，整筆請求套用長上下文費率。每日定價檢查會核對標準牌價，另列 Beta 優惠提醒（[#99](https://github.com/doggy8088/TokenUsageInsights/issues/99)）。
+- 修正 [Kimi K3.2 Flash](https://ollama.com/library/kimi-k3.2-flash) 誤用 Kimi K3 費率導致費用高估的問題。`kimi-k3.2-flash` 和 `kimi-k3.2-flash:cloud` 每百萬個 Token 的輸入、快取讀取與輸出分別按 0.30、0.006、1.20 美元估算。
 
 ### 資料影響
 
