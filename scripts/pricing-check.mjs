@@ -39,7 +39,7 @@ function toNumber(value) {
 
 // 分級列（如 "(<200k)"）屬於長上下文費率，官方基礎價不適用，因此排除。
 export function isBaseRow(name) {
-  return !/\((?:<|>)\s*\d+k\)/i.test(name);
+  return !/\([<>≥]\s*\d+k\)/i.test(name);
 }
 
 export function normalizeName(name) {
@@ -74,11 +74,13 @@ export function officialKey(name) {
   return normalizeName(cleaned);
 }
 
-// 取出價格文字中的第一個金額；若為促銷格式（"$0.75 through Dec 31, 2026. $1.50 starting ..."）一併回傳促銷後價格。
+// 第一個金額是現價。官方另列促銷後價格或標準牌價時，保留兩者供報告比對。
 export function parsePrice(cell) {
   if (!cell) return null;
   const promo = cell.match(/\$([\d.]+)\s+through\s+(.+?\d{4})\.\s*\$([\d.]+)\s+starting/i);
   if (promo) return { now: Number(promo[1]), after: Number(promo[3]), until: promo[2] };
+  const listed = cell.match(/\$(\d+(?:\.\d+)?)\s*\(list price\s+\$(\d+(?:\.\d+)?)\)/i);
+  if (listed) return { now: Number(listed[1]), list: Number(listed[2]), after: null, until: null };
   const m = cell.match(/\$\s*([\d,]*\.?\d+)/);
   return m ? { now: Number(m[1].replace(/,/g, '')), after: null, until: null } : null;
 }
@@ -547,8 +549,8 @@ export function insertCsvRows(csvText, { global = [], cursor = [], globalPrefix 
   return `${lines.join('\n')}\n`;
 }
 
-// pricing.csv 依慣例記錄標準牌價：有促銷時以促銷後價格（after）為準，促銷價僅作報告提醒。
-const standardPrice = (p) => (p.after != null ? p.after : p.now);
+// pricing.csv 採標準牌價，促銷價僅作提醒。xAI 列出牌價但未指定優惠截止日。
+const standardPrice = (p) => p.list ?? p.after ?? p.now;
 const matchesPrice = (local, p) => Math.abs(local - standardPrice(p)) <= EPSILON;
 
 export function compareProvider(csvRows, official, ignoreModels = [], options = {}) {
@@ -571,7 +573,11 @@ export function compareProvider(csvRows, official, ignoreModels = [], options = 
     ]) {
       if (local == null || !price) continue;
       if (!matchesPrice(local, price)) {
-        diffs.push(`${label}：CSV ${local} → 官方標準價 ${standardPrice(price)}${price.after != null ? `（目前促銷價 ${price.now}，至 ${price.until}）` : ''}`);
+        const until = price.until ? `，至 ${price.until}` : '';
+        const promo = price.list != null || price.after != null ? `（目前促銷價 ${price.now}${until}）` : '';
+        diffs.push(`${label}：CSV ${local} → 官方標準價 ${standardPrice(price)}${promo}`);
+      } else if (price.list != null) {
+        promos.push(`${csvKey(row.model)} ${label}：官方目前促銷價 ${price.now}，CSV 採標準牌價 ${price.list}`);
       } else if (price.after != null) {
         promos.push(`${csvKey(row.model)} ${label}：官方目前促銷價 ${price.now}，${price.until} 後為 ${price.after}（CSV 已採後者）`);
       }

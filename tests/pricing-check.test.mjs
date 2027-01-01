@@ -64,6 +64,7 @@ test('parseCsv 解析價格與部署類型', () => {
 
 test('isBaseRow 排除分級列', () => {
   assert.equal(isBaseRow('Gemini 3.1 Pro (<200k)'), false);
+  assert.equal(isBaseRow('Grok 5 Beta (≥256k)'), false);
   assert.equal(isBaseRow('Gemini 3.5 Flash'), true);
 });
 
@@ -80,6 +81,30 @@ test('parseTableProvider 只讀指定段落並去除上下文後綴', () => {
   assert.equal(entries.size, 4);
   assert.equal(entries.get('gpt 5.5').input.now, 5);
   assert.equal(entries.get('gpt 6.1 sol').input.now, 2); // 不會被 Flex 段落覆蓋
+});
+
+test('xAI 同時列出 Beta 優惠價與牌價時，以牌價核對短上下文並提醒折扣', () => {
+  const official = parseTableProvider(`### Text API Pricing
+
+| Model | Context | Input / 1M tokens | Cached input / 1M tokens | Output / 1M tokens |
+| --- | --- | --- | --- | --- |
+| grok-5-beta (Beta) (< 256k prompt tokens) | 576k | $1.00 (list price $2.00) | $0.10 (list price $0.20) | $3.00 (list price $6.00) |
+| grok-5-beta (Beta) (≥ 256k prompt tokens) | 576k | $2.00 (list price $4.00) | $0.20 (list price $0.40) | $6.00 (list price $12.00) |
+`, '### Text API Pricing');
+  assert.deepEqual(compareProvider([], official).missing, ['grok-5-beta']);
+  const rows = parseCsv(`model,deployment,unit,input,cached,output,batch
+Grok 5 Beta,xAI API,1M Tokens,2.00,0.20,6.00,N/A
+Grok 5 Beta (≥256k),xAI API,1M Tokens,4.00,0.40,12.00,N/A`);
+  const result = compareProvider(rows, official);
+  assert.deepEqual(result.missing, []);
+  assert.deepEqual(result.mismatches, []);
+  assert.equal(result.promos.length, 3);
+  assert.match(result.promos.join('\n'), /快取輸入.*0\.1.*0\.2/);
+  assert.doesNotMatch(result.promos.join('\n'), /null|undefined/);
+
+  const discounted = compareProvider([{ ...rows[0], input: 1 }], official);
+  assert.match(discounted.mismatches[0].diffs[0], /官方標準價 2/);
+  assert.doesNotMatch(discounted.mismatches[0].diffs[0], /null|undefined/);
 });
 
 test('parseGeminiProvider 只取 Standard 表格並解析促銷價', () => {
