@@ -223,15 +223,16 @@ pub fn load_pricing_table_entries() -> Vec<PricingEntry> {
 
 /// Parsed long-context threshold marker from a pricing rule label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ThresholdRule {
-    is_greater: bool,
-    threshold_tokens: u64,
+pub(crate) enum ThresholdRule {
+    AtMost(u64),
+    Above(u64),
+    AtLeast(u64),
 }
 
 /// Parse a model/rule label into a normalized base name and optional threshold.
 ///
-/// Threshold labels have appeared as `(>272k)`, `(>272k context length)`, and
-/// `(>200k)`. Parse the number instead of coupling matching to one boundary.
+/// Legacy `(<Nk)` / `(>Nk)` pairs put equality in the short tier. Use a base
+/// price plus `(≥Nk)` when the long tier starts exactly at the threshold.
 pub(crate) fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>) {
     let lower = name.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
@@ -242,8 +243,7 @@ pub(crate) fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '>' || c == '<' {
-            let is_greater = c == '>';
+        if matches!(c, '>' | '<' | '≥') {
             let mut j = i + 1;
             while j < chars.len() && chars[j].is_ascii_whitespace() {
                 j += 1;
@@ -258,9 +258,11 @@ pub(crate) fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>
                 let digits: String = chars[digits_start..j].iter().collect();
                 if let Ok(value) = digits.parse::<u64>() {
                     if threshold.is_none() {
-                        threshold = Some(ThresholdRule {
-                            is_greater,
-                            threshold_tokens: value.saturating_mul(1_000),
+                        let tokens = value.saturating_mul(1_000);
+                        threshold = Some(match c {
+                            '≥' => ThresholdRule::AtLeast(tokens),
+                            '>' => ThresholdRule::Above(tokens),
+                            _ => ThresholdRule::AtMost(tokens),
                         });
                     }
 
@@ -296,10 +298,10 @@ pub(crate) fn parse_threshold_rule(name: &str) -> (String, Option<ThresholdRule>
 }
 
 fn threshold_matches(rule: ThresholdRule, prompt_tokens: u64) -> bool {
-    if rule.is_greater {
-        prompt_tokens > rule.threshold_tokens
-    } else {
-        prompt_tokens <= rule.threshold_tokens
+    match rule {
+        ThresholdRule::AtMost(tokens) => prompt_tokens <= tokens,
+        ThresholdRule::Above(tokens) => prompt_tokens > tokens,
+        ThresholdRule::AtLeast(tokens) => prompt_tokens >= tokens,
     }
 }
 
@@ -1660,23 +1662,15 @@ mod tests {
     fn parse_threshold_rule_supports_variable_boundaries_and_legacy_suffix() {
         let (short_base, short) = parse_threshold_rule("Gemini 3.1 Pro (Low) (< 200K)");
         assert_eq!(short_base, "gemini31prolow");
-        assert_eq!(
-            short,
-            Some(ThresholdRule {
-                is_greater: false,
-                threshold_tokens: 200_000,
-            })
-        );
+        assert_eq!(short, Some(ThresholdRule::AtMost(200_000)));
 
         let (long_base, long) = parse_threshold_rule("GPT-5.5 (>272k context length)");
         assert_eq!(long_base, "gpt55");
-        assert_eq!(
-            long,
-            Some(ThresholdRule {
-                is_greater: true,
-                threshold_tokens: 272_000,
-            })
-        );
+        assert_eq!(long, Some(ThresholdRule::Above(272_000)));
+
+        let (base, inclusive) = parse_threshold_rule("Grok 5 Beta (≥256k)");
+        assert_eq!(base, "grok5beta");
+        assert_eq!(inclusive, Some(ThresholdRule::AtLeast(256_000)));
     }
 
     #[test]
@@ -1882,6 +1876,34 @@ mod tests {
                 (long_context - 25.608).abs() < 1e-12,
                 "unexpected long-context fast cost for {model_name}: {long_context}"
             );
+        }
+    }
+
+    #[test]
+    fn packaged_grok_5_beta_uses_list_prices_from_256k_prompt_tokens_inclusive() {
+        let rules = PreparedPricingRules::from_rules(load_pricing_rules());
+        for model in [
+            "grok-5-beta",
+            "Grok 5 Beta",
+            "Grok 5 Beta (Low)",
+            "Grok 5 Beta (Medium)",
+            "Grok 5 Beta (High)",
+            "Grok 5 Beta (Max)",
+        ] {
+            // Output is billed at the selected rate but does not count toward the threshold.
+            for (input, cached, output, expected) in [
+                (200_000, 55_999, 10_000, 0.471_199_8),
+                (200_000, 56_000, 10_000, 0.942_4),
+                (256_001, 0, 10_000, 1.144_004),
+            ] {
+                let cost = rules
+                    .calculate_usage_cost(Some(model), input, output, cached, 0, 0)
+                    .unwrap();
+                assert!(
+                    (cost - expected).abs() < 1e-12,
+                    "{model} {input}+{cached}: {cost}"
+                );
+            }
         }
     }
 

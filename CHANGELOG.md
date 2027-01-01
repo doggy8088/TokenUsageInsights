@@ -4,6 +4,14 @@
 
 ## [未發行]
 
+### 修正
+
+- 補上 [Grok 5 Beta](https://docs.grok.com/developers/grok-5-beta#pricing) 的預估費用。一般輸入與快取讀取合計達 256,000 個 Token 時，整筆請求套用長上下文費率。每日定價檢查會核對標準牌價，另列 Beta 優惠提醒（[#99](https://github.com/doggy8088/TokenUsageInsights/issues/99)）。
+
+### 資料影響
+
+- 重新查詢報表即可估算既有 `grok-5-beta` 用量，無須重新匯入。供應商回報的實際費用仍優先採用。若使用內建牌價估算，金額會是 Beta 五折優惠價的兩倍。
+
 ## [1.11.3] - 2027-01-01
 
 ### 修正
